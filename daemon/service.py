@@ -1877,12 +1877,17 @@ class Service:
         refuses a model the account does not have."""
         with self.lock:
             live = self.profiles.active()
-            row = self.rows.get(live) or {}
-            models = [m for g in row.get('groups') or [] for m in g.get('models') or []]
+        models = self.account_models(live)
         changed = agy_model.fit(models, str(self.root / 'agy_model.json'))
         if changed:
             with self.lock:
                 self.event('agy_model_changed', selected=changed[1], previous=changed[0])
+
+    def account_models(self, label):
+        """The models Google lists for an account (from its last quota summary), [] when unknown."""
+        with self.lock:
+            row = self.rows.get(label) or {}
+            return [m for g in row.get('groups') or [] for m in g.get('models') or []]
 
     def own_agy(self, fn, *args, **kwargs):
         """Run a broker call that runs agy itself; its conversation writes must not read as the user's work."""
@@ -2210,7 +2215,7 @@ class Service:
         return found
 
     def warm_idle(self, now=None):
-        """At most one warm-up per provider per poll; Gemini only while agy is idle."""
+        """At most one warm-up per provider per poll."""
         now = time.time() if now is None else now
         done = set()
         for provider, label, idle, reset in self.warm_candidates(now):
@@ -2226,17 +2231,11 @@ class Service:
             if (provider in done or (now - first < WARM_DELAY and not expected)
                     or now - self.warm_last.get(key, 0) < WARM_RETRY):
                 continue
-            if provider == 'gemini' and self.busy():
-                continue
             prefix = '' if provider == 'gemini' else provider + '_'
             try:
                 if provider == 'gemini':
-                    if not self.switch_lock.acquire(blocking=False):
-                        continue
-                    try:
-                        self.own_agy(self.broker.warm, label)
-                    finally:
-                        self.switch_lock.release()
+                    # straight to Google in the account's own name: open agy sessions do not matter (2026-12-01)
+                    self.client.warm(label, self.account_models(label))
                 elif provider == 'claude':
                     self.claude.warm(label)
                 else:

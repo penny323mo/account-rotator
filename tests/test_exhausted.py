@@ -80,7 +80,7 @@ class ExhaustedAccountTests(unittest.TestCase):
                        'B': grow('B', 90, 46)}
         now = time.time()
         self.s.warm_idle(now); self.s.warm_idle(now + WARM_DELAY + 1)
-        self.broker.warm.assert_not_called()
+        self.s.client.warm.assert_not_called()
 
 
 if __name__ == '__main__':

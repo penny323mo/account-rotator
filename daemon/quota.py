@@ -25,6 +25,8 @@ BASE = 'https://daily-cloudcode-pa.googleapis.com/v1internal:'
 # any version works); a bare "antigravity" gets the Claude and GPT group alone.
 USER_AGENT = 'antigravity/cli/1.3.6'
 TOKEN_URL = 'https://oauth2.googleapis.com/token'
+# Warm-up model per quota-group model (agy's own ids, lowest effort); Hydrogen is offered on every account so far.
+WARM_MODELS = (('Gemini 4 Hydrogen', 'gemini-4-hydrogen-low'), ('Gemini 3.8 Flash', 'gemini-3.8-flash-low'))
 
 
 class QuotaError(Exception):
@@ -161,8 +163,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request(url, data, access=None):
-    if url not in (TOKEN_URL, BASE + 'loadCodeAssist', BASE + 'retrieveUserQuotaSummary'):
+def request(url, data, access=None, timeout=15):
+    if url not in (TOKEN_URL, BASE + 'loadCodeAssist', BASE + 'retrieveUserQuotaSummary', BASE + 'generateContent'):
         raise QuotaError('ENDPOINT_NOT_ALLOWED')
     form = url == TOKEN_URL
     body = urllib.parse.urlencode(data).encode() if form else json.dumps(data).encode()
@@ -173,7 +175,7 @@ def request(url, data, access=None):
     try:
         # Direct TLS to Google; no environment proxy gets account credentials.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        with opener.open(urllib.request.Request(url, body, headers), timeout=15) as r:
+        with opener.open(urllib.request.Request(url, body, headers), timeout=timeout) as r:
             raw = r.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 raise QuotaError('RESPONSE_TOO_LARGE')
@@ -313,7 +315,8 @@ class QuotaClient:
         self.tokens[ident] = (fingerprint, d['access_token'], time.time() + lifetime)
         return d['access_token']
 
-    def fetch(self, label):
+    def signed_in(self, label, call):
+        """call(access, project) as the stored account `label`; a stale access token is refreshed once."""
         token, audience, ident = self.profiles.read(label)
         for attempt in range(2):
             access = self.access_token(token, audience, ident, force=bool(attempt))
@@ -324,13 +327,34 @@ class QuotaClient:
                     project = project.get('id')
                 if not isinstance(project, str) or not project:
                     raise QuotaError('PROJECT_UNAVAILABLE')
-                groups = normalize(request(BASE + 'retrieveUserQuotaSummary', {'project': project}, access))
-                return {'label': label, 'status': 'OK', 'updated_at': stamp(), 'groups': groups,
-                        'email': self.profiles.display_email(label) if hasattr(self.profiles, 'display_email') else None}
+                return call(access, project)
             except QuotaError as e:
                 if str(e) != 'QUOTA_HTTP_401' or attempt:
                     raise
         raise QuotaError('LOGIN_REQUIRED')
+
+    def fetch(self, label):
+        def summary(access, project):
+            groups = normalize(request(BASE + 'retrieveUserQuotaSummary', {'project': project}, access))
+            return {'label': label, 'status': 'OK', 'updated_at': stamp(), 'groups': groups,
+                    'email': self.profiles.display_email(label) if hasattr(self.profiles, 'display_email') else None}
+        return self.signed_in(label, summary)
+
+    def warm(self, label, models=()):
+        """Start an idle account's quota clock with one tiny request in its own name, straight to Google: no agy run
+        and no Keychain swap, so it works while agy sessions are open (2026-12-01: an agy left open since the day
+        before made every helper warm-up answer BUSY for ~20 h and no Gemini account was warmed)."""
+        model = next((m for name, m in WARM_MODELS if name in models), WARM_MODELS[0][1])
+
+        def prompt(access, project):
+            request(BASE + 'generateContent', {'model': model, 'project': project, 'request': {
+                'contents': [{'role': 'user', 'parts': [{'text': 'Reply with OK.'}]}],
+                'generationConfig': {'maxOutputTokens': 16}}}, access, timeout=60)
+            return {'status': 'PASS', 'warmed': label, 'model': model}
+        try:
+            return self.signed_in(label, prompt)
+        except QuotaError as e:
+            raise QuotaError('WARM_' + str(e).replace('QUOTA_', '', 1)) from None
 
 
 if __name__ == '__main__':

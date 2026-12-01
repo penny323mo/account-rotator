@@ -164,14 +164,6 @@ class Broker:
         self.on_park = None  # Service: callback([(item, error)]) after paused agy sessions were resumed
         self.fit_model = None  # Service: callback() after a switch: agy's model, before anything starts again
 
-    def warm(self, label):
-        """One tiny agy prompt as an idle account (helper restores the live account afterwards)."""
-        try:
-            proc = subprocess.run([str(self.helper), '--json', 'warm', label], capture_output=True, timeout=120)
-        except subprocess.TimeoutExpired:
-            raise QuotaError('WARM_TIMEOUT_CHECK_CURRENT') from None
-        return parse_warm(proc)
-
     def repair(self):
         """agy (1.5.8+) deletes the Keychain item when its own write fails and signs in from a file; the helper puts
         that sign-in back into the Keychain. Returns the adopted label, or None."""
