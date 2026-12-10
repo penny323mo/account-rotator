@@ -22,6 +22,7 @@ from enroll import AccountAdder
 import re
 from quota import Profiles, QuotaClient, QuotaError, stamp, timestamp
 import agy_model
+import login_tabs
 
 DEFAULTS = {'enabled': False, 'poll_seconds': 60, 'time_enabled': False,
             'hourly_minutes': [15], 'usage_enabled': True, 'remaining_below': 5,
@@ -2583,6 +2584,32 @@ class Service:
                 self.refresh_requested.set()
             self.switch_lock.release()
 
+    def login_tabs_kinds(self):
+        """The tools whose sign-in works now (live account known, no account being added): their sign-in pages
+        in the browser are leftovers (login_tabs)."""
+        with self.lock:
+            adding = (self.enrolling or {}).get('provider')
+            kinds = []
+            if self.active and not self.recovery_required and adding != 'gemini':
+                kinds.append('agy')
+            if self.claude_state.get('active') and adding != 'claude':
+                kinds.append('claude')
+            return kinds
+
+    def login_tabs_loop(self, close=login_tabs.close):
+        """Every few minutes: close sign-in pages agy / Claude Code left open while they could not read their login
+        (2026-12-10: the Keychain stalled for two hours and other agents' agy runs opened one each)."""
+        while not self.stop.wait(300):
+            self.close_login_tabs(close)
+
+    def close_login_tabs(self, close=login_tabs.close):
+        kinds = self.login_tabs_kinds()
+        closed = close(kinds) if kinds else 0
+        if closed:
+            with self.lock:
+                self.event('login_tabs_closed', count=closed)
+        return closed
+
     def policy_loop(self):
         while not self.stop.wait(5):
             try:
@@ -2823,6 +2850,7 @@ def serve(root, service_factory=Service):
         os.chmod(path, 0o600)
         threading.Thread(target=service.poll_loop, daemon=True).start()
         threading.Thread(target=service.policy_loop, daemon=True).start()
+        threading.Thread(target=service.login_tabs_loop, daemon=True).start()
         try:
             server.serve_forever(poll_interval=0.5)
         finally:
