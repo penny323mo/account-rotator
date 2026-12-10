@@ -8,6 +8,7 @@ never open a browser (no-browser shim) and closed only their own pages, so these
 While the live account of a tool is known (its sign-in works), a sign-in page of that tool's own OAuth client is a
 leftover: it is closed. Only pages of these clients are touched; a browser that is not running is not started."""
 import subprocess
+import time
 
 # The OAuth clients in the pages' URLs (also URL-encoded inside claude.ai/login?returnTo=...)
 CLIENTS = {
@@ -15,6 +16,13 @@ CLIENTS = {
     'claude': ('9d1c250a-e61b-44d9-88ed-5944d1962f5e',),
 }
 BROWSERS = ('Safari', 'Google Chrome')
+# macOS asks once whether the rotator may control a browser (Automation). While that question is open the call waits,
+# and a refusal stays: a browser that refused is not asked again until the rotator restarts, one that did not answer
+# (question still open) not for an hour, so no pile of questions appears (2026-12-11 01:12: the first run waited 30 s
+# for Safari's question).
+REFUSED = -1743  # errAEEventNotPermitted
+WAIT_AFTER_NO_ANSWER = 3600
+held = {}  # browser -> time it may be asked again (float('inf'): refused)
 SCRIPT = """
 set n to 0
 if application "%(app)s" is running then
@@ -47,11 +55,22 @@ def close(kinds, run=subprocess.run):
     kinds = [k for k in kinds if k in CLIENTS]
     if not kinds:
         return 0
-    closed = 0
+    closed, now = 0, time.time()
     for app in BROWSERS:
+        if held.get(app, 0) > now:
+            continue
         try:
             r = run(['osascript', '-e', script(app, kinds)], capture_output=True, text=True, timeout=30)
-            closed += int((r.stdout or '0').strip() or 0) if r.returncode == 0 else 0
+        except subprocess.TimeoutExpired:
+            held[app] = now + WAIT_AFTER_NO_ANSWER
+            continue
         except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+            continue
+        if r.returncode == 0:
+            try:
+                closed += int((r.stdout or '0').strip() or 0)
+            except ValueError:
+                pass
+        elif str(REFUSED) in (r.stderr or ''):
+            held[app] = float('inf')
     return closed

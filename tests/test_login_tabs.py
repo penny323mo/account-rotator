@@ -27,6 +27,18 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(login_tabs.close([], run), 0)
         run.assert_not_called()
 
+    def test_a_browser_that_refused_or_did_not_answer_is_not_asked_again_soon(self):
+        login_tabs.held.clear()
+        self.addCleanup(login_tabs.held.clear)
+        import subprocess
+        run = Mock(side_effect=[Mock(returncode=1, stdout='', stderr='execution error: Not authorized to send Apple '
+                                                                        'events to Safari. (-1743)'),
+                                subprocess.TimeoutExpired('osascript', 30)])
+        self.assertEqual(login_tabs.close(['agy'], run), 0)
+        run = Mock()
+        self.assertEqual(login_tabs.close(['agy'], run), 0)
+        run.assert_not_called()  # Safari refused, Chrome's question is still open
+
 
 class ServiceTests(unittest.TestCase):
     def setUp(self):
