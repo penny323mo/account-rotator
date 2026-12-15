@@ -42,7 +42,7 @@ LABEL_RE = re.compile(r"^CLAUDE_[A-Z0-9_]{1,20}$")
 MAX_VALUE = 3900  # `security -i` splits longer command lines
 REFRESH_MARGIN = 300  # seconds: refresh an idle token that expires sooner than this
 LOGIN_TMUX = "claude-account-login"
-URL_RE = re.compile(r"https://claude\.com/cai/oauth/authorize\?\S+")
+URL_RE = re.compile(r"https://claude\.(?:com/cai|ai)/oauth/authorize\?\S+")  # claude 2.1.345 prints claude.ai/oauth/authorize
 CODE_RE = re.compile(r"[A-Za-z0-9_\-#.]{10,400}")
 QUOTA_MARKERS = ("usage limit", "rate limit", "Rate limit", "429", "limit reached", "Claude AI usage limit")
 

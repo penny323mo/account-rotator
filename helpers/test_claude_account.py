@@ -225,6 +225,11 @@ class LoginTests(Base):
     def test_start_prints_the_sign_in_url_from_claude(self):
         self.assertEqual(self.start()['url'], self.URL)
 
+    def test_start_prints_the_url_claude_2_1_345_shows(self):
+        url = 'https://claude.ai/oauth/authorize?z-muF-08gr5rdq8iPtTcCs3_f9yJZI7wGZ3osQbcv2nZs'
+        self.screen = self.screen.replace(self.URL, url)
+        self.assertEqual(self.start()['url'], url)
+
     def test_start_refuses_bad_labels(self):
         for label in ('claude_b', 'CLAUDE_B; rm'):
             with self.assertRaises(SystemExit):
