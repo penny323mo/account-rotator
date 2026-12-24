@@ -13,6 +13,11 @@ PROMPT = """✻ done
   ⏵⏵ bypass permissions on"""
 
 
+# Claude Code 2.1.357's own usage-limit menu, as read from the screen
+LIMIT_MENU = ('─' * 60 + '\n  What do you want to do?\n\n  ❯ 1. Stop and wait for limit to reset\n    2. Switch to usage credits\n'
+              '    3. Upgrade your plan\n\n  enter to confirm · esc to cancel')
+
+
 class Session:
     """A Claude Code prompt: /remote-control opens a menu while a link is held, connects otherwise."""
     def __init__(self, pid, link, connected=True):
@@ -21,6 +26,8 @@ class Session:
         self.notice = False  # Claude Code's "We recommend compacting earlier" dialog over the input box
 
     def screen(self):
+        if self.notice == 'limit':
+            return LIMIT_MENU
         if self.notice:
             return (' We recommend compacting earlier\n   ❯ Autocompact at ‹ 400k › tokens\n     Keep auto (1m tokens)\n'
                     '   ↑/↓ choose · ←/→ change size · enter confirm · esc not now')
@@ -361,6 +368,15 @@ class RelinkerTests(unittest.TestCase):
         # "We recommend compacting earlier ... esc not now" kept a session's link from coming back
         for pid in (10, 20):
             self.io.sessions[pid].notice = True
+        self.run_it()
+        self.assertEqual(sorted(self.reports), [('Clawbook', 'new-10-1', None), ('Control room', 'new-20-1', None)])
+        for pid in (10, 20):
+            self.assertEqual((self.io.sessions[pid].notice, self.io.sessions[pid].history), (False, []))
+
+    def test_the_usage_limit_menu_is_closed_first(self):
+        # 2026-12-24: a session that hit the limit just before the switch sat behind this menu without a link
+        for pid in (10, 20):
+            self.io.sessions[pid].notice = 'limit'
         self.run_it()
         self.assertEqual(sorted(self.reports), [('Clawbook', 'new-10-1', None), ('Control room', 'new-20-1', None)])
         for pid in (10, 20):
