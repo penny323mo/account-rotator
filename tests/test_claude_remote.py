@@ -400,6 +400,12 @@ class RelinkerTests(unittest.TestCase):
         self.assertEqual(self.io.sessions[10].title, 'Clawbook')
         self.assertEqual(self.r.drops(), {})
 
+    def test_a_branch_of_a_branch_still_gets_the_name_it_had_before_both(self):
+        former = [{'name': 'some prompt (Branch)'}, {'name': 'other prompt (Branch)'}, {'name': 'Clawbook'}, {'name': 'Older'}]
+        self.assertEqual(Relinker.link_name({'name': 'x (Branch)', 'formerNames': former}), 'Clawbook')
+        self.assertEqual(Relinker.link_name({'name': 'Mine', 'formerNames': former}), 'Mine')
+        self.assertEqual(Relinker.link_name({'name': 'x (Branch)', 'formerNames': former[:2]}), 'x (Branch)')
+
     def test_a_conversation_open_in_a_second_terminal_keeps_its_link_there(self):
         self.io.notices = lambda sid: []
         self.r.drops()

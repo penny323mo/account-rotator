@@ -320,10 +320,11 @@ class Relinker:
     @staticmethod
     def link_name(record):
         """The session's name; a branch Claude Code made itself keeps the name the user knows from the phone."""
-        name, former = record.get('name') or '', record.get('formerNames') or []
-        if name.endswith('(Branch)') and former and isinstance(former[0], dict) and former[0].get('name'):
-            return former[0]['name']
-        return record.get('name')
+        name = record.get('name')
+        if not (name or '').endswith('(Branch)'):
+            return name
+        former = [f.get('name') for f in record.get('formerNames') or [] if isinstance(f, dict)]  # newest first
+        return next((n for n in former if n and not n.endswith('(Branch)')), name)  # a branch can be branched again
 
     def drops(self):
         """{pid: (record, when)} for sessions whose last Remote Control line is Claude Code dropping the link on its
