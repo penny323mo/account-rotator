@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import isolation  # noqa: F401  (no real Claude Code session is typed into)
+from unittest.mock import patch
 from claude_remote import Relinker
 
 PROMPT = """✻ done
@@ -18,14 +19,31 @@ LIMIT_MENU = ('─' * 60 + '\n  What do you want to do?\n\n  ❯ 1. Stop and wai
               '    3. Upgrade your plan\n\n  enter to confirm · esc to cancel')
 
 
+# Claude Code's question when a session goes on under another login, as read from the screen (2.1.341 - 2.1.358)
+OWNER_ROWS = ['Exit Claude Code', 'Change login', 'Copy to {to} and continue',
+              "Continue, and don't ask again for {by} \u2192\n    {to}"]
+OWNER = ('❯ hello\n' + '─' * 60 + '\n  This session belongs to another account\n\n  Started as    {by}\n  Logged in as  {to}\n\n'
+         '{rows}\n\n  enter to confirm · esc to exit\n' + '─' * 50 + ' Clawbook ─')
+CONFIRM = ('❯ hello\n' + '─' * 60 + '\n  Continue this session as {to}?\n\n  Continuing this conversation in a new account shares '
+           "its history,\n  including the files that Claude read, with that account. You won't\n  be asked again about "
+           "sessions started as\n  {by} while you're logged in as\n  {to}.\n\n{rows}\n\n  enter to confirm · esc to cancel\n"
+           + '─' * 50 + ' Clawbook ─')
+
+
 class Session:
     """A Claude Code prompt: /remote-control opens a menu while a link is held, connects otherwise."""
     def __init__(self, pid, link, connected=True):
         self.pid, self.link, self.connected = pid, link, connected
         self.menu, self.selected, self.history, self.n, self.buffer, self.title = False, 2, [], 0, '', None
+        self.owner, self.row, self.exited, self.moved = 'c@x.com', 0, False, False  # the "another account" question
         self.notice = False  # Claude Code's "We recommend compacting earlier" dialog over the input box
 
     def screen(self):
+        if self.notice in ('owner', 'confirm'):
+            rows = OWNER_ROWS if self.notice == 'owner' else ['Continue', 'Go Back']
+            rows = '\n'.join(('  ❯ ' if i == self.row else '    ') + r for i, r in enumerate(rows))
+            return (OWNER if self.notice == 'owner' else CONFIRM).replace('{rows}', rows) \
+                .replace('{by}', self.owner).replace('{to}', 'b@x.com')
         if self.notice == 'limit':
             return LIMIT_MENU
         if self.notice:
@@ -48,6 +66,19 @@ class Session:
             self.connected, self.link, self.title = True, f'new-{self.pid}-{self.n}', title or None
 
     def key(self, key):
+        if self.notice in ('owner', 'confirm'):
+            last = 3 if self.notice == 'owner' else 1
+            if key in ('up', 'down'):
+                self.row = min(last, max(0, self.row + (1 if key == 'down' else -1)))
+            elif self.notice == 'owner':
+                if key == 'enter' and self.row == 3:
+                    self.notice, self.row = 'confirm', 1
+                else:
+                    self.exited = True  # Esc, or Enter on any other row, ends or copies the session
+            else:
+                self.moved = key == 'enter' and self.row == 0
+                self.notice, self.row = (False if self.moved else 'owner'), 0
+            return
         if self.notice:
             self.notice = key != 'esc'
             if self.notice:
@@ -98,7 +129,7 @@ class FakeIO:
             if literal:
                 s.buffer += k
             else:
-                s.key({'Up': 'up', 'Enter': 'enter', 'Escape': 'esc'}[k])
+                s.key({'Up': 'up', 'Down': 'down', 'Enter': 'enter', 'Escape': 'esc'}[k])
 
     def screen(self, pane):
         return self.sessions[self.panes[pane]].screen()
@@ -413,6 +444,59 @@ class RelinkerTests(unittest.TestCase):
         self.assertEqual(sorted(self.reports), [('Clawbook', 'new-10-1', None), ('Control room', 'new-20-1', None)])
         for pid in (10, 20):
             self.assertEqual((self.io.sessions[pid].notice, self.io.sessions[pid].history), (False, []))
+
+    def owner_question(self, *pids, owner='c@x.com'):
+        self.r.accounts = lambda: {'a@x.com', 'b@x.com', 'c@x.com'}
+        for pid in pids:
+            self.io.sessions[pid].notice, self.io.sessions[pid].owner = 'owner', owner
+            self.io.meta[pid].update(status='waiting', waitingFor='dialog open')
+
+    def test_a_session_started_under_another_own_account_goes_on_before_it_is_relinked(self):
+        # 2026-12-24: two sessions sat behind this question after a switch, without a link
+        self.owner_question(10, 20)
+        self.run_it()
+        self.assertEqual(sorted(self.reports), [('Clawbook', 'new-10-1', None), ('Control room', 'new-20-1', None)])
+        for pid in (10, 20):
+            s = self.io.sessions[pid]
+            self.assertEqual((s.moved, s.exited, s.notice, s.history), (True, False, False, []))
+
+    def test_the_question_is_answered_whenever_it_comes_up(self):
+        # a session was relinked and asked 35 s later, when its background command finished
+        self.owner_question(10, 20)
+        self.assertEqual([(r['name'], e) for r, e in self.r.answer_owner_questions()],
+                         [('Clawbook', None), ('Control room', None)])
+        self.assertTrue(all(s.moved and not s.exited for s in self.io.sessions.values()))
+        self.assertEqual(self.r.answer_owner_questions(), [])
+
+    def test_the_question_about_an_account_that_is_not_the_users_is_left_alone(self):
+        self.owner_question(10, 20, owner='stranger@x.com')
+        self.assertEqual([e for _, e in self.r.answer_owner_questions()], ['OTHER_ACCOUNT', 'OTHER_ACCOUNT'])
+        self.run_it()
+        self.assertEqual(sorted(e for _, _, e in self.reports), ['PROMPT_NOT_READY', 'PROMPT_NOT_READY'])
+        for s in self.io.sessions.values():
+            self.assertEqual((s.notice, s.row, s.moved, s.exited), ('owner', 0, False, False))
+
+    def test_the_question_is_left_alone_when_the_row_cannot_be_reached(self):
+        self.owner_question(10, 20)
+        with patch.object(Session, 'key', lambda s, key: s.__setattr__('exited', s.exited or key in ('enter', 'esc'))):
+            self.assertEqual([e for _, e in self.r.answer_owner_questions()], ['MENU_UNEXPECTED', 'MENU_UNEXPECTED'])
+        self.assertFalse(any(s.exited for s in self.io.sessions.values()))
+
+    def test_the_question_quoted_in_a_conversation_is_not_answered(self):
+        self.owner_question(10)
+        quoted = self.io.sessions[10].screen()
+        self.io.sessions[10].notice = False
+        self.assertIsNone(self.r.owner_question(quoted + '\n' + PROMPT))
+        self.assertIsNotNone(self.r.owner_question(quoted))
+
+    def test_a_link_lost_without_a_word_comes_back(self):
+        # 2026-12-24: the question took the link away and Claude Code wrote no "disconnected" line
+        self.io.notices = lambda sid: [(7, 'Remote Control doesn\u2019t show this conversation\u2019s earlier messages')]
+        self.assertEqual(self.r.drops(), {})
+        self.io.sessions[10].link, self.io.sessions[10].connected = None, False
+        for _ in range(2):  # still known at the next poll
+            self.assertEqual({pid: at for pid, (_, at) in self.r.drops().items()}, {10: 7})
+        self.assertEqual(Relinker(self.io).drops(), {})  # never seen with a link here (e.g. resumed): left alone
 
     def test_a_draft_is_never_sent_along_with_remote_control(self):
         self.io.sessions[20].screen = lambda: PROMPT.replace('❯', '❯ 幫我寫條訊息畀 Control-room')

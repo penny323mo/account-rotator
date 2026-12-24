@@ -59,10 +59,20 @@ NOTICE = re.compile(r'esc not now')
 # answers (2026-12-24: open for over an hour, no link after a switch, PROMPT_NOT_READY). Esc only closes it
 # (tried in 2.1.357). Both the title and its own first choice must be there: other menus are left alone.
 LIMIT_MENU = re.compile(r'What do you want to do\?[^─]*(?:Stop and wait for limit to reset|Wait here, then continue)')
+# After a switch Claude Code asks, the next time a session does something, whether it may go on under the new login
+# (2026-12-24 21:12). Its first row and Esc END the session; "Copy to" goes on in a copy without the link. The row that
+# keeps the same conversation leads to a second question that has to be confirmed. Both are read with the spaces taken
+# out: a narrow terminal wraps them.
+OWNER_TITLES = ('This session belongs to another account', 'Continue this session as ')
+OWNER_ASK = re.compile(r'Startedas(\S+?)Loggedinas(\S+?)❯?ExitClaudeCode')
+OWNER_CONFIRM = re.compile(r'Continuethissessionas(\S+?)\?\S*sessionsstartedas(\S+?)whileyou.reloggedinas\S+?\.❯?Continue❯?GoBack')
+OWNER_KEEP = re.compile(r"^\s+❯ Continue, and don.t ask", re.M)
+OWNER_YES = re.compile(r'^\s+❯ Continue\s*$', re.M)
+REGISTERED = 'Remote Control doesn'  # "... doesn't show this conversation's earlier messages": written on registering
 PROJECTS = os.path.expanduser('~/.claude/projects')
 DIM = re.compile(r'\x1b\[2m.*?(?:\x1b\[(?:0|22)?m|$)', re.M)
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
-KEYS = {'up': 'Up', 'enter': 'Enter', 'esc': 'Escape'}
+KEYS = {'up': 'Up', 'down': 'Down', 'enter': 'Enter', 'esc': 'Escape'}
 
 
 def prompt_typed(content):
@@ -294,6 +304,8 @@ class Relinker:
     def __init__(self, io=None, pickup=PICKUP, limit=LIMIT, poll=POLL):
         self.io = io or SystemIO()
         self.pickup, self.limit, self.poll = pickup, limit, poll
+        self.accounts = lambda: ()  # the user's own Claude sign-ins (emails); the service fills this in
+        self.answering = threading.Lock()  # a relink and a poll must not both press keys in the same question
         self.linked = {}  # pid -> the conversation it was last seen holding a link in (see drops)
 
     def remote_sessions(self):
@@ -335,17 +347,80 @@ class Relinker:
                 if not any(o['pid'] != r['pid'] and o.get('sessionId') == r['sessionId'] for o in records):
                     out[r['pid']] = (r, 'moved')
                 continue
-            self.linked.pop(r['pid'], None)
+            held = self.linked.pop(r['pid'], None)
             try:
                 lines = self.io.notices(r['sessionId'])
             except OSError:
                 continue
             if lines and lines[-1][1].startswith('Remote Control disconnected') and TAKEN_OVER not in lines[-1][1]:
                 out[r['pid']] = (r, lines[-1][0])
+            elif held and lines and lines[-1][1].startswith(REGISTERED):
+                # it held a link here and nothing was written since: the "another account" question took it away
+                # (2026-12-24). Turning it off by hand writes a line.
+                self.linked[r['pid']] = held
+                out[r['pid']] = (r, lines[-1][0])
+        return out
+
+    @staticmethod
+    def owner_question(screen):
+        """('ask' or 'confirm', the account it was started as, the account signed in now) when Claude Code's "another
+        account" question is open at the bottom of the screen, else None. Text quoting it in a conversation has an
+        input line below it."""
+        screen = '\n'.join(screen.rstrip().splitlines()[-26:])
+        start = max(screen.rfind(title) for title in OWNER_TITLES)
+        if start < 0 or re.search(r'^❯', screen[start:], re.M):
+            return None
+        text = re.sub(r'\s+', '', screen[start:])
+        ask, confirm = OWNER_ASK.search(text), OWNER_CONFIRM.search(text)
+        if ask:
+            return 'ask', ask[1].lower(), ask[2].lower()
+        return ('confirm', confirm[2].lower(), confirm[1].lower()) if confirm else None
+
+    def answer_owner(self, where):
+        """Let a session go on under the new login ("Continue, and don't ask again"), only when both accounts are the
+        user's own. None when no question is left, else an error code. Enter is pressed only on the row that is seen to be
+        chosen, Esc never: it ends the session."""
+        with self.answering:
+            for _ in range(2):
+                question = self.owner_question(self.bottom(where, 26))
+                if not question:
+                    return None
+                own = {str(e).lower() for e in self.accounts() if e}
+                if question[1] not in own or question[2] not in own:
+                    return 'OTHER_ACCOUNT'
+                key, chosen = ('down', OWNER_KEEP) if question[0] == 'ask' else ('up', OWNER_YES)
+                for _ in range(4):
+                    if chosen.search(self.bottom(where, 26)):
+                        break
+                    self.send(where, key)
+                    self.io.sleep(1)
+                screen = self.bottom(where, 26)
+                if self.owner_question(screen) != question or not chosen.search(screen):
+                    return 'MENU_UNEXPECTED'
+                self.send(where, 'enter')
+                self.io.sleep(4)
+            return 'MENU_UNEXPECTED' if self.owner_question(self.bottom(where, 26)) else None
+
+    def answer_owner_questions(self):
+        """[(record, error or None)] for every session waiting behind that question. It comes up whenever a session next
+        does something, often after the switch's relink is done."""
+        out = []
+        for r in self.io.records():
+            if r.get('status') != 'waiting' or r.get('waitingFor') != 'dialog open' \
+                    or not isinstance(r.get('pid'), int) or not self.io.alive(r['pid']):
+                continue
+            where = self.terminal(r)
+            try:
+                if where and self.owner_question(self.bottom(where, 26)):
+                    out.append((r, self.answer_owner(where)))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue  # looked at again at the next poll
         return out
 
     def prompt_empty(self, where):
         """Its input line holds nothing: a draft is never sent along with /remote-control."""
+        if self.owner_question(self.bottom(where, 26)) and self.answer_owner(where):
+            return False  # never Esc here: it ends the session
         screen = self.io.typed_screen(where)
         shown = '\n'.join(screen.rstrip().splitlines()[-14:])
         if NOTICE.search(shown) or LIMIT_MENU.search(shown):

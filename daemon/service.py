@@ -333,6 +333,8 @@ class Service:
         self.claude_waiting = False
         self.claude_relinking = False
         self.claude_relink_gen = 0  # a newer switch's relink supersedes the one still running
+        self.relinker.accounts = self.claude_emails
+        self.claude_owner_reported = {}  # session id -> the "another account" question already reported
         self.claude_reconnected = {}  # session id -> time of the dropped-link notice already acted on
         self.claude_continued = {}  # session id -> {'uuid', 'tries', 'at'}: what was already continued
         self.claude_continuing = False
@@ -658,6 +660,10 @@ class Service:
             pass  # never breaks polling
         with self.lock:
             self.clear_used_picks()
+        try:
+            self.claude_answer_owner()
+        except Exception:
+            pass  # best effort; never breaks polling
         try:
             self.claude_reconnect()
         except Exception:
@@ -1155,6 +1161,27 @@ class Service:
                 with self.lock:
                     if gen is None or gen == self.claude_relink_gen:  # a newer relink keeps the flag
                         self.claude_relinking = False
+
+    def claude_emails(self):
+        with self.lock:
+            return {r.get('email') for r in self.claude_state['profiles'].values() if r.get('email')}
+
+    def claude_answer_owner(self):
+        """After a switch Claude Code asks each session whether it may go on under the new login, and the session (and
+        its Remote Control) waits for an answer: between the user's own accounts it goes on (see claude_remote)."""
+        for record, error in self.relinker.answer_owner_questions():
+            name = record.get('name') or os.path.basename((record.get('cwd') or '').rstrip('/'))
+            with self.lock:
+                if not error:
+                    self.event('claude_owner_continued', project=name, selected=self.claude_state['active'])
+                    continue
+                asked = record.get('statusUpdatedAt')
+                if self.claude_owner_reported.get(record['sessionId'], '') == asked:
+                    continue  # the same question, still open
+                self.claude_owner_reported[record['sessionId']] = asked
+                self.event('claude_owner_failed', project=name, error=error)
+                if self.config['notify']:
+                    self.notifier(f'{name} 問緊可唔可以用而家嘅 Claude 帳號繼續，要你自己揀（唔好撳 Esc，會閂咗佢）')
 
     def claude_reconnect(self):
         """Links Claude Code dropped without a switch (the network, 2026-11-12 08:07: every session gave up after a

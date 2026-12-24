@@ -129,6 +129,17 @@ class ClaudeServiceTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual([e.get('error') for e in self.s.events if e['kind'] == 'claude_remote_failed'], ['OLD_LOGIN'])
 
+    def test_the_another_account_question_is_answered_for_own_accounts_and_reported_once_otherwise(self):
+        self.s.claude_state['profiles'] = {'CLAUDE_A': {'email': 'a@x.com'}, 'CLAUDE_B': {'email': None}}
+        self.assertEqual(self.s.claude_emails(), {'a@x.com'})
+        room = {'sessionId': 's2', 'name': 'Room', 'statusUpdatedAt': 5}
+        self.s.relinker = Mock(answer_owner_questions=Mock(side_effect=[
+            [({'sessionId': 's1', 'name': 'Clawbook'}, None), (room, 'OTHER_ACCOUNT')], [(room, 'OTHER_ACCOUNT')]]))
+        self.s.claude_answer_owner()
+        self.s.claude_answer_owner()
+        self.assertEqual([(e['kind'], e['project']) for e in self.s.events if e['kind'].startswith('claude_owner')],
+                         [('claude_owner_continued', 'Clawbook'), ('claude_owner_failed', 'Room')])
+
     def test_links_the_network_dropped_come_back_once_anthropic_answers(self):
         import threading
         runs = []

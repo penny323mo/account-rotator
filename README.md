@@ -50,6 +50,10 @@ runs out, and start idle accounts' usage clocks.
   switch when they run inside **tmux**; for other terminals you are told to run `/remote-control` yourself.
   間中有 session 冇察覺轉咗帳號，會繼續用舊帳號；app 會核對出嚟並通知你重開佢（`claude --resume`）。 · Now and then a
   session misses the switch and stays on the old account; the app detects this and tells you to restart it (`claude --resume`).
+- 轉帳號後 Claude Code 問「This session belongs to another account」，而兩個都係你加入咗嘅帳號，rotator 會揀
+  「Continue, and don't ask again」：即係對話紀錄（包括讀過嘅檔案）會交畀新帳號。 · When Claude Code asks whether a
+  session may go on under the new login and both accounts are enrolled here, the rotator answers "Continue, and don't ask
+  again": the conversation, including files Claude read, is then shared with the new account.
 
 **接續同 ▶ · Continuing and ▶**
 
