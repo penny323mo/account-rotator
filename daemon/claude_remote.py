@@ -294,6 +294,7 @@ class Relinker:
     def __init__(self, io=None, pickup=PICKUP, limit=LIMIT, poll=POLL):
         self.io = io or SystemIO()
         self.pickup, self.limit, self.poll = pickup, limit, poll
+        self.linked = {}  # pid -> the conversation it was last seen holding a link in (see drops)
 
     def remote_sessions(self):
         """Running Claude Code sessions that have a Remote Control link: {pid: record}."""
@@ -304,16 +305,37 @@ class Relinker:
         """Sessions whose link Claude Code itself dropped and nobody brought back: {pid: record}."""
         return {pid: r for pid, (r, _) in self.drops().items()}
 
+    @staticmethod
+    def link_name(record):
+        """The session's name; a branch Claude Code made itself keeps the name the user knows from the phone."""
+        name, former = record.get('name') or '', record.get('formerNames') or []
+        if name.endswith('(Branch)') and former and isinstance(former[0], dict) and former[0].get('name'):
+            return former[0]['name']
+        return record.get('name')
+
     def drops(self):
         """{pid: (record, when)} for sessions whose last Remote Control line is Claude Code dropping the link on its
         own: an account switch, or the network (2026-11-12 08:04-08:07 HKT a network edge answered 403 for 3 minutes
         and all five sessions gave up). A link the user disconnected (/remote-control, a local-command line) or one
-        another device took over (409) is left alone."""
+        another device took over (409) is left alone.
+        Also a session that moved to another conversation and lost its link on the way: after an account switch Claude
+        Code can go on in a "(Branch)" of the conversation, which starts without one (2026-12-24 10:18, 2.5 min after
+        the switch's relink had worked). Not when that conversation is open in a second terminal: the link is that
+        one's."""
         out = {}
-        for r in self.io.records():
-            if r.get('bridgeSessionId') or r.get('kind', 'interactive') != 'interactive' \
-                    or not isinstance(r.get('pid'), int) or not r.get('sessionId') or not self.io.alive(r['pid']):
+        records = [r for r in self.io.records() if isinstance(r.get('pid'), int) and self.io.alive(r['pid'])]
+        self.linked = {pid: sid for pid, sid in self.linked.items() if any(r['pid'] == pid for r in records)}
+        for r in records:
+            if r.get('kind', 'interactive') != 'interactive' or not r.get('sessionId'):
                 continue
+            if r.get('bridgeSessionId'):
+                self.linked[r['pid']] = r['sessionId']
+                continue
+            if self.linked.get(r['pid'], r['sessionId']) != r['sessionId']:
+                if not any(o['pid'] != r['pid'] and o.get('sessionId') == r['sessionId'] for o in records):
+                    out[r['pid']] = (r, 'moved')
+                continue
+            self.linked.pop(r['pid'], None)
             try:
                 lines = self.io.notices(r['sessionId'])
             except OSError:
@@ -474,7 +496,7 @@ class Relinker:
                 else:
                     before = record.get('bridgeSessionId')
                     attempts += 1
-                    waiting = self.reregister(where, record.get('name'))
+                    waiting = self.reregister(where, self.link_name(record))
                     if not waiting:
                         after = next((r for r in self.io.records() if r.get('pid') == pid), {}).get('bridgeSessionId')
                         if not after or after == before:

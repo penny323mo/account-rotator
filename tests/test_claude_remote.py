@@ -352,6 +352,38 @@ class RelinkerTests(unittest.TestCase):
         self.r.run(lambda rec, link, err: self.reports.append((rec['name'], link, err)), {})
         self.assertIn(('Clawbook', 'new-10-1', None), self.reports)
 
+    def branch(self, **meta):
+        """Claude Code goes on in a branch of Clawbook's conversation, which has no link."""
+        self.io.sessions[10].link, self.io.sessions[10].connected = None, False
+        self.io.meta[10].update(sessionId='sess-branch-of-10', name='some prompt (Branch)',
+                                formerNames=[{'name': 'Clawbook', 'sessionId': 'sess-10'}], **meta)
+
+    def test_a_session_that_went_on_in_a_branch_gets_its_link_back_under_its_own_name(self):
+        # 2026-12-24 10:18: relinked after the switch, then branched on the next message and was offline on the phone
+        self.io.notices = lambda sid: []
+        self.assertEqual(self.r.drops(), {})   # seen with its link
+        self.branch()
+        self.assertEqual({pid: at for pid, (_, at) in self.r.drops().items()}, {10: 'moved'})
+        self.r.run(lambda rec, link, err: self.reports.append((rec['name'], link, err)), {})
+        self.assertIn(('some prompt (Branch)', 'new-10-1', None), self.reports)
+        self.assertEqual(self.io.sessions[10].title, 'Clawbook')
+        self.assertEqual(self.r.drops(), {})
+
+    def test_a_conversation_open_in_a_second_terminal_keeps_its_link_there(self):
+        self.io.notices = lambda sid: []
+        self.r.drops()
+        self.branch()
+        self.io.meta[20]['sessionId'] = 'sess-branch-of-10'
+        self.assertEqual(self.r.drops(), {})
+
+    def test_a_new_conversation_after_a_link_was_turned_off_by_hand_stays_off(self):
+        self.io.notices = lambda sid: []
+        self.r.drops()
+        self.io.sessions[10].link, self.io.sessions[10].connected = None, False
+        self.assertEqual(self.r.drops(), {})   # turned off, same conversation
+        self.branch()
+        self.assertEqual(self.r.drops(), {})
+
     def test_a_link_another_device_took_over_stays_off(self):
         self.io.sessions[10].link, self.io.sessions[10].connected = None, False
         self.io.lines = {10: [(5, 'Remote Control disconnected \u2014 another connection took over this session '
