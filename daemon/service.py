@@ -1138,7 +1138,10 @@ class Service:
         def report(record, link, error):
             with self.lock:
                 name = record.get('name') or os.path.basename((record.get('cwd') or '').rstrip('/'))
-                if error:
+                if error == 'NAME_NOT_SET':  # the link works, claude.ai lists it under another name
+                    self.event('claude_remote_relinked', project=name, summary=f'https://claude.ai/code/{link}')
+                    self.event('claude_remote_unnamed', project=name)
+                elif error:
                     self.event('claude_remote_failed', project=name, error=error)
                     if self.config['notify']:
                         self.notifier(f"{why}，{name} 重連咗遙控但仍然屬於舊帳號：要重開佢（claude --resume）先會轉"

@@ -36,6 +36,8 @@ class Session:
         self.pid, self.link, self.connected = pid, link, connected
         self.menu, self.selected, self.history, self.n, self.buffer, self.title = False, 2, [], 0, '', None
         self.owner, self.row, self.exited, self.moved = 'c@x.com', 0, False, False  # the "another account" question
+        self.renamed = 0  # times its link was given a name on claude.ai
+        self.named = None  # Claude Code 2.1.347 or later: its own session name, which its links are listed under
         self.notice = False  # Claude Code's "We recommend compacting earlier" dialog over the input box
 
     def screen(self):
@@ -57,13 +59,18 @@ class Session:
 
     def type(self, text):
         command, _, title = text.partition(' ')
-        if command != '/remote-control':
+        if self.named and command == '/rename':
+            self.named = title
+        elif command != '/remote-control':
             self.history.append(text)
         elif self.connected:
             self.menu, self.selected = True, 2
         else:
             self.n += 1
-            self.connected, self.link, self.title = True, f'new-{self.pid}-{self.n}', title or None
+            self.connected, self.link, self.title = True, f'new-{self.pid}-{self.n}', title or self.named
+            if self.named and title:  # 2.1.347: the text is a message to Claude, no longer the name
+                self.history.append(title)
+                self.title = 'Chat on this-mac'
 
     def key(self, key):
         if self.notice in ('owner', 'confirm'):
@@ -113,7 +120,7 @@ class FakeIO:
         out = []
         for pid, m in self.meta.items():
             s = self.sessions.get(pid)
-            out.append({'pid': pid, 'sessionId': f'sess-{pid}', 'status': self.status[pid],
+            out.append({'pid': pid, 'sessionId': f'sess-{pid}', 'status': self.status[pid], 'version': '2.1.341',
                         'bridgeSessionId': s.link if s else None, **m})
         return out
 
@@ -142,6 +149,22 @@ class FakeIO:
 
     def last_message(self, session_id):
         return self.limits.get(session_id, ('u-1', False))
+
+    foreign = ()      # pids whose conversation began under another account: Claude Code keeps its name to itself
+    unnameable = ()   # pids whose link refuses a name
+
+    def at(self, link):
+        return next(s for s in self.sessions.values() if s.link == link)
+
+    def title(self, link):
+        s = self.at(link)
+        return 'Chat on this-mac' if s.pid in self.foreign and not s.renamed else s.title
+
+    def rename(self, link, name):
+        s = self.at(link)
+        if s.pid in self.unnameable:
+            raise OSError('refused')
+        s.title, s.renamed = name, s.renamed + 1
 
     def owned(self, link):
         return not any(link.startswith(f'new-{pid}-') for pid in self.stale)
@@ -399,6 +422,51 @@ class RelinkerTests(unittest.TestCase):
         self.assertIn(('some prompt (Branch)', 'new-10-1', None), self.reports)
         self.assertEqual(self.io.sessions[10].title, 'Clawbook')
         self.assertEqual(self.r.drops(), {})
+
+    def newer(self, pid, version='2.1.347'):
+        self.io.meta[pid]['version'] = version
+        self.io.sessions[pid].named = self.io.meta[pid]['name']
+
+    def test_a_newer_claude_code_is_relinked_under_its_name_without_a_message(self):
+        # 2026-12-25 17:18: "/remote-control <name>" sent the name to Claude as a message and the link was listed as "Chat on <host>"
+        self.newer(10)
+        self.newer(20, '2.2.0')
+        self.io.sessions[10].connected = False  # one lost its link already, the other still holds the old one
+        self.run_it()
+        self.assertEqual(sorted(self.reports), [('Clawbook', 'new-10-1', None), ('Control room', 'new-20-1', None)])
+        self.assertEqual([(s.title, s.history) for s in self.io.sessions.values()], [('Clawbook', []), ('Control room', [])])
+
+    def test_a_link_claude_code_listed_under_another_name_gets_the_sessions_own(self):
+        # 2026-12-25 17:50: a conversation begun under another account is listed as "Chat on <host>", /rename or not
+        self.newer(10)
+        self.newer(20)
+        self.io.foreign = (10,)
+        self.run_it()
+        self.assertEqual(sorted(self.reports), [('Clawbook', 'new-10-1', None), ('Control room', 'new-20-1', None)])
+        self.assertEqual([(self.io.title(s.link), s.renamed) for s in self.io.sessions.values()],
+                         [('Clawbook', 1), ('Control room', 0)])  # a right name is not written again
+
+    def test_a_name_that_could_not_be_given_is_reported_with_the_link(self):
+        self.newer(10)
+        self.io.foreign = self.io.unnameable = (10,)
+        self.run_it()
+        self.assertIn(('Clawbook', 'new-10-1', 'NAME_NOT_SET'), self.reports)
+
+    def test_a_branch_in_a_newer_claude_code_is_renamed_back_before_it_is_relinked(self):
+        self.io.notices = lambda sid: []
+        self.r.drops()
+        self.branch()
+        self.newer(10)
+        self.r.drops()
+        self.r.run(lambda rec, link, err: self.reports.append((rec['name'], link, err)), {})
+        self.assertIn(('some prompt (Branch)', 'new-10-1', None), self.reports)
+        s = self.io.sessions[10]
+        self.assertEqual((s.named, s.title, s.history), ('Clawbook', 'Clawbook', []))
+
+    def test_the_version_that_reads_the_text_as_a_message(self):
+        for version, expected in (('2.1.341', True), ('2.1.346', True), ('2.1.347', False), ('2.1.358', False),
+                                  ('2.10.0', False), ('3.0.0', False), (None, False), ('?', False)):
+            self.assertEqual(Relinker.takes_a_name({'version': version}), expected, version)
 
     def test_a_branch_of_a_branch_still_gets_the_name_it_had_before_both(self):
         former = [{'name': 'some prompt (Branch)'}, {'name': 'other prompt (Branch)'}, {'name': 'Clawbook'}, {'name': 'Older'}]

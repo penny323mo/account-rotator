@@ -7,7 +7,7 @@ been picked up (Claude Code re-reads the Keychain about every 30 s) and the sess
 its tmux pane (sessions in other terminals cannot be typed into and are reported instead):
 
   /remote-control on a session that still believes it is connected only opens a menu showing the OLD link, so: /remote-control -> the menu must be on screen -> Up, Up ->
-  "Disconnect this session" must be the selected line -> Enter -> /remote-control <its name> again, which registers a
+  "Disconnect this session" must be the selected line -> Enter -> /remote-control again (with its name before 2.1.347), which registers a
   new link under the live account (without the name the phone lists it as "<hostname>-local-<random words>"). Every key after the first is sent only once the screen shows what it expects (Up at an
   empty prompt would recall the last message); anything unexpected is closed with Escape and reported.
 
@@ -32,6 +32,7 @@ from datetime import datetime
 
 SESSIONS = os.path.expanduser('~/.claude/sessions')
 API = 'https://api.anthropic.com/v1/code/sessions/'
+NAMING_API = 'https://api.anthropic.com/v1/sessions/'  # the one that takes a new title (API answers 405)
 TMUX = next((p for p in ('/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux') if os.path.exists(p)), 'tmux')
 TMUX_PIECE = 2000  # characters; tmux refuses a command over ~16 KB ("command too long"), 2000 x 4-byte chars fits
 
@@ -224,16 +225,29 @@ class SystemIO:
         paths = glob.glob(os.path.join(PROJECTS, '*', f'{session_id}.jsonl'))
         return os.path.getmtime(paths[0]) if paths else 0
 
+    def ask(self, url, **change):
+        """claude.ai's answer about a Remote Control link, as the live login; `change` is written to it."""
+        raw = subprocess.run(['security', 'find-generic-password', '-s', 'Claude Code-credentials', '-a',
+                              os.environ.get('USER', ''), '-w'], capture_output=True, text=True, timeout=10).stdout
+        token = json.loads(raw)['claudeAiOauth']['accessToken']
+        req = urllib.request.Request(url, headers={
+            'Authorization': 'Bearer ' + token, 'anthropic-version': '2023-06-01',
+            'anthropic-beta': 'ccr-byoc-2025-07-29', 'Content-Type': 'application/json'},
+            **({'data': json.dumps(change).encode(), 'method': 'PATCH'} if change else {}))
+        with urllib.request.urlopen(req, timeout=20) as answer:
+            return json.load(answer)
+
+    def title(self, link):
+        """The name claude.ai and the phone list this link under."""
+        return self.ask(NAMING_API + link).get('title')
+
+    def rename(self, link, name):
+        self.ask(NAMING_API + link, title=name)
+
     def owned(self, link):
         """True when the live login can see this Remote Control link, False when it cannot, None when unknown."""
         try:
-            raw = subprocess.run(['security', 'find-generic-password', '-s', 'Claude Code-credentials', '-a',
-                                  os.environ.get('USER', ''), '-w'], capture_output=True, text=True, timeout=10).stdout
-            token = json.loads(raw)['claudeAiOauth']['accessToken']
-            req = urllib.request.Request(API + link, headers={
-                'Authorization': 'Bearer ' + token, 'anthropic-version': '2023-06-01',
-                'anthropic-beta': 'ccr-byoc-2025-07-29'})
-            urllib.request.urlopen(req, timeout=20).close()
+            self.ask(API + link)
             return True
         except urllib.error.HTTPError as e:
             return False if e.code == 404 else None
@@ -325,6 +339,14 @@ class Relinker:
             return name
         former = [f.get('name') for f in record.get('formerNames') or [] if isinstance(f, dict)]  # newest first
         return next((n for n in former if n and not n.endswith('(Branch)')), name)  # a branch can be branched again
+
+    @staticmethod
+    def takes_a_name(record):
+        """Whether its /remote-control takes the session's name. From Claude Code 2.1.347 the text after it is sent to
+        Claude as a message (2026-12-25: two sessions were messaged their own name and listed as "Chat on <host>");
+        /remote-control alone registers under the session's own name there. An unknown version gets no text."""
+        numbers = re.match(r'(\d+)\.(\d+)\.(\d+)', str(record.get('version') or ''))
+        return bool(numbers) and tuple(map(int, numbers.groups())) < (2, 1, 347)
 
     def drops(self):
         """{pid: (record, when)} for sessions whose last Remote Control line is Claude Code dropping the link on its
@@ -450,12 +472,18 @@ class Relinker:
     def bottom(self, where, lines=14):
         return '\n'.join(self.io.screen(where).rstrip().splitlines()[-lines:])
 
-    def reregister(self, where, name=None):
+    def reregister(self, where, record):
         """None when done, else an error code (the screen was not what the next key expects).
-        The name goes on every /remote-control: a connected session ignores it and opens the menu, a disconnected one
-        (Claude Code drops the link itself when it notices the account change) registers under it."""
-        name = ' '.join((name or '').split())
-        command = f'/remote-control {name}' if name else '/remote-control'
+        Where /remote-control takes a name it goes on every one: a connected session ignores it and opens the menu, a
+        disconnected one (Claude Code drops the link itself when it notices the account change) registers under it.
+        A newer Claude Code registers under the session's own name, so a branch is given its old name back first."""
+        name = ' '.join((self.link_name(record) or '').split())
+        command = '/remote-control'
+        if name and self.takes_a_name(record):
+            command += f' {name}'
+        elif name and name != record.get('name'):
+            self.send(where, text=f'/rename {name}')
+            self.io.sleep(2)
         self.send(where, text=command)
         self.io.sleep(3)
         if MENU in self.bottom(where):  # it still holds a link (the old account's): disconnect it first
@@ -475,6 +503,23 @@ class Relinker:
         if MENU in self.bottom(where):  # connected already (nothing to disconnect after all): just close the menu
             self.send(where, 'esc')
         return None
+
+    def keep_name(self, link, name):
+        """True once claude.ai lists the link under the session's name. A conversation begun under another account is
+        listed as "Chat on <host>": Claude Code keeps its name to itself there, /rename included (2026-12-25)."""
+        name = ' '.join((name or '').split())
+        for _ in range(ATTEMPTS if name else 0):
+            try:
+                if self.io.title(link) == name:
+                    return True
+                self.io.rename(link, name)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+                pass
+            self.io.sleep(3)
+        try:
+            return not name or self.io.title(link) == name
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            return False
 
     def stopped_sessions(self):
         """Idle running sessions whose last message is the usage-limit error: {pid: (record, error uuid)}."""
@@ -572,7 +617,7 @@ class Relinker:
                 else:
                     before = record.get('bridgeSessionId')
                     attempts += 1
-                    waiting = self.reregister(where, self.link_name(record))
+                    waiting = self.reregister(where, record)
                     if not waiting:
                         after = next((r for r in self.io.records() if r.get('pid') == pid), {}).get('bridgeSessionId')
                         if not after or after == before:
@@ -580,7 +625,8 @@ class Relinker:
                         elif self.io.owned(after) is False:
                             waiting = 'OLD_LOGIN'  # registered under the previous account
                         else:
-                            return report(record, after, None)
+                            named = self.keep_name(after, self.link_name(record))
+                            return report(record, after, None if named else 'NAME_NOT_SET')
                     if attempts >= ATTEMPTS:
                         return report(record, None, waiting)
             except (OSError, ValueError, subprocess.SubprocessError):

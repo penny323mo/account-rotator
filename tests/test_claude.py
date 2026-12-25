@@ -99,6 +99,12 @@ class ClaudeServiceTests(unittest.TestCase):
         self.assertIn(('claude_remote_relinked', 'Clawbook', None), kinds)
         self.assertIn(('claude_remote_failed', 'Room', 'NO_TERMINAL'), kinds)
 
+    def test_a_link_back_under_another_name_is_said_so_not_called_failed(self):
+        self.s.relinker = Mock(run=lambda report, before, stop: report({'name': 'Clawbook'}, 'session_1', 'NAME_NOT_SET'))
+        self.s.claude_relink({})
+        kinds = [e['kind'] for e in self.s.events]
+        self.assertEqual([k for k in kinds if k.startswith('claude_remote')], ['claude_remote_relinked', 'claude_remote_unnamed'])
+
     def relink_with(self, runs):
         """claude.use to CLAUDE_B with a relinker whose runs report what `runs` says, in turn."""
         import threading
