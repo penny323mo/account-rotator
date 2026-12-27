@@ -652,9 +652,17 @@ class ContinueTests(Base):
         cmd = m.resume_command(plan, self.TID, 'continue')
         self.assertEqual(cmd[:3], [m.CODEX, 'resume', self.TID])
         for flag, value in (('-C', '/work/proj'), ('-s', 'danger-full-access'), ('-a', 'never'), ('-m', 'gpt-6-astra'),
-                            ('--add-dir', '/work/shared'), ('-c', 'model_reasoning_effort="medium"')):
+                            ('-c', 'model_reasoning_effort="medium"')):
             self.assertEqual(cmd[cmd.index(flag) + 1], value)
         self.assertEqual(cmd[-1], 'continue')
+
+    def test_extra_folders_never_go_through_add_dir(self):
+        # Codex CLI 0.180.0 leaves at once on a resume with --add-dir (2026-12-27 16:43, three continues in a row)
+        for sandbox, kept in (('danger-full-access', False), ('workspace-write', True), ('read-only', False)):
+            self.write_thread([self.context(sandbox=sandbox), self.settings()])
+            cmd = m.resume_command(self.plan(), self.TID, 'continue')
+            self.assertNotIn('--add-dir', cmd)
+            self.assertEqual('sandbox_workspace_write.writable_roots=["/work/shared"]' in cmd, kept, sandbox)
 
     def test_later_turn_context_overrides_older_settings(self):
         self.write_thread([self.settings(), self.context(sandbox='workspace-write', model='gpt-6-sol', effort='high')])

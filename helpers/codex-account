@@ -583,9 +583,11 @@ def resume_command(plan, thread_id, prompt):
         cmd += ["-c", f'model_reasoning_effort="{plan["effort"]}"']
     # Its "Update available" screen would take the prompt, as the trust question did (ensure_trusted)
     cmd += ["-c", "check_for_update_on_startup=false"]
-    for root in plan.get("roots") or []:
-        if root != plan.get("cwd"):
-            cmd += ["--add-dir", root]
+    # Codex CLI 0.180.0 refuses --add-dir on a resume ("Cannot confirm --add-dir in the current workspace before
+    # resuming.") and leaves at once. Only workspace-write needs the extra folders named; full access has them already.
+    extra = [root for root in plan.get("roots") or [] if root != plan.get("cwd")]
+    if extra and plan.get("sandbox") == "workspace-write":
+        cmd += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps(extra, ensure_ascii=False)}"]
     return cmd + [prompt]
 
 
