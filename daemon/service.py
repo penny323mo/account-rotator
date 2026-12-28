@@ -398,6 +398,14 @@ class Service:
             self.next_pick.update({k: saved[k] for k in self.next_pick if isinstance(saved.get(k), str)})
         except (OSError, ValueError, AttributeError):
             pass
+        # Accounts taken out of the rotation; Antigravity's are those not in config['participants'] (rotation_off_all)
+        self.rotation_off = {'codex': [], 'claude': []}
+        try:
+            saved = json.loads((self.root / 'rotation_off.json').read_text())
+            self.rotation_off.update({k: [x for x in saved[k] if isinstance(x, str)] for k in self.rotation_off
+                                      if isinstance(saved.get(k), list)})
+        except (OSError, ValueError, AttributeError):
+            pass
         self.notifier = notifier or (lambda message: None)
         self.config_path = self.root / 'config.json'
         self.config = copy.deepcopy(DEFAULTS)
@@ -561,6 +569,7 @@ class Service:
                     'activity': copy.deepcopy(self.activity),
                     'enrolling': copy.deepcopy(self.enrolling),
                     'warmup': dict(self.warmup), 'next_pick': dict(self.next_pick),
+                    'rotation_off': self.rotation_off_all(),
                     'schedules': copy.deepcopy(self.schedules)}
 
     def ranked(self, now):
@@ -608,8 +617,9 @@ class Service:
 
     def recommend_other(self, state, now):
         """The Codex / Claude account the rotator would pick next (same order as Antigravity), or None."""
-        ranked = self.with_pick('codex' if state is self.codex_state else 'claude',
-                                codex_order(state['profiles'], state['active'], now, self.config['remaining_below']))
+        provider = 'codex' if state is self.codex_state else 'claude'
+        ranked = self.with_pick(provider, codex_order(self.in_rotation(provider), state['active'], now,
+                                                      self.config['remaining_below']))
         return ranked[0] if ranked else None
 
     def recommend(self, now):
@@ -1578,8 +1588,8 @@ class Service:
                         self.event('codex_waiting_quota', selected=active, stay=True)
                     candidates = []
                 else:
-                    candidates = self.with_pick('codex', codex_order(rows, active, now, self.config['remaining_below'])) \
-                        if state['auto'] else []
+                    candidates = self.with_pick('codex', codex_order(self.in_rotation('codex'), active, now,
+                                                                     self.config['remaining_below'])) if state['auto'] else []
                 if capture:
                     pass
                 elif not candidates and not self.codex_all_exhausted:
@@ -1814,6 +1824,9 @@ class Service:
             else:
                 state = self.codex_state if provider == 'codex' else self.claude_state
                 state['profiles'].pop(label, None)
+                if label in self.rotation_off[provider]:
+                    self.rotation_off[provider].remove(label)
+                    self.save_rotation_off()
                 self.event(f'{provider}_account_removed', selected=label)
             self.refresh_requested.set()
             return self.status()
@@ -1861,6 +1874,9 @@ class Service:
                 profiles = (self.codex_state if provider == 'codex' else self.claude_state)['profiles']
                 if label in profiles:
                     profiles[new] = profiles.pop(label)
+                if label in self.rotation_off[provider]:
+                    self.rotation_off[provider] = [new if x == label else x for x in self.rotation_off[provider]]
+                    self.save_rotation_off()
             for kept in (self.warm_seen, self.warm_last, self.warm_resets):
                 if (provider, label) in kept:
                     kept[(provider, new)] = kept.pop((provider, label))
@@ -2160,7 +2176,7 @@ class Service:
                            selected=item['label'], **({'error': error} if error else {}))
 
     def pick_labels(self, provider):
-        return (list(self.config['participants']) if provider == 'gemini'
+        return (list(self.rows) if provider == 'gemini'
                 else list(self.codex_state['profiles']) if provider == 'codex' else list(self.claude_state['profiles']))
 
     def pick_active(self, provider):
@@ -2175,10 +2191,57 @@ class Service:
         with self.lock:
             if label is not None and (label not in self.pick_labels(provider) or label == self.pick_active(provider)):
                 raise QuotaError('UNKNOWN_PROFILE')
+            if label in self.rotation_off_all()[provider]:
+                raise QuotaError('ROTATION_OFF')
             self.next_pick[provider] = label
             self.save_next_pick()
             prefix = '' if provider == 'gemini' else f'{provider}_'
             self.event(f'{prefix}next_picked' if label else f'{prefix}next_pick_cleared', selected=label)
+            return self.status()
+
+    def rotation_off_all(self):
+        """{provider: labels taken out of the rotation}. Antigravity shares the list in the settings (參與輪轉)."""
+        return {'gemini': [x for x in self.rows if x not in self.config['participants']],
+                **{k: list(v) for k, v in self.rotation_off.items()}}
+
+    def in_rotation(self, provider):
+        """The Codex / Claude accounts that may be suggested or switched to by the rotator itself."""
+        rows = (self.codex_state if provider == 'codex' else self.claude_state)['profiles']
+        return {label: r for label, r in rows.items() if label not in self.rotation_off[provider]}
+
+    def save_rotation_off(self):
+        atomic_json(self.root / 'rotation_off.json', self.rotation_off)
+
+    def rotation_set(self, params):
+        """Take an account out of the rotation (enabled false) or put it back: the rotator does not suggest it, switch
+        to it or warm it up. A switch by hand or on schedule still goes there. One account always stays in."""
+        provider, label, value = params.get('provider'), params.get('label'), params.get('enabled')
+        if not isinstance(provider, str) or provider not in self.next_pick or not isinstance(label, str) or type(value) is not bool:
+            raise QuotaError('INVALID_PARAMS')
+        with self.lock:
+            known = self.pick_labels(provider)
+            if label not in known:
+                raise QuotaError('UNKNOWN_PROFILE')
+            off = self.rotation_off_all()[provider]
+            if value == (label not in off):
+                return self.status()
+            if not value and not any(x != label and x not in off for x in known):
+                raise QuotaError('SELECT_AT_LEAST_ONE_KNOWN_PROFILE')
+            if provider == 'gemini':
+                members = self.config['participants']
+                config = {**self.config, 'participants': members + [label] if value else [x for x in members if x != label]}
+                atomic_json(self.config_path, config)
+                self.config = config
+                self.revision += 1
+                self.drop_auto_pending()
+            else:
+                self.rotation_off[provider] = [x for x in off if x != label] + ([] if value else [label])
+                self.save_rotation_off()
+            if not value and self.next_pick[provider] == label:
+                self.next_pick[provider] = None
+                self.save_next_pick()
+            prefix = '' if provider == 'gemini' else f'{provider}_'
+            self.event(f"{prefix}rotation_{'on' if value else 'off'}", selected=label)
             return self.status()
 
     def save_next_pick(self):
@@ -2193,9 +2256,9 @@ class Service:
 
     def clear_used_picks(self):
         """A pick is done once that account is live (however it got there)."""
-        changed = False
+        changed, off = False, self.rotation_off_all()
         for provider, pick in self.next_pick.items():
-            if pick and (pick == self.pick_active(provider) or pick not in self.pick_labels(provider)):
+            if pick and (pick == self.pick_active(provider) or pick not in self.pick_labels(provider) or pick in off[provider]):
                 self.next_pick[provider], changed = None, True
         if changed:
             self.save_next_pick()
@@ -2225,7 +2288,7 @@ class Service:
                         found.append(('gemini', label, clock_idle(remaining, reset, now, length), reset))
             if self.warmup['codex'] and not (self.codex_state['switching'] or self.enrolling):
                 live_busy = None
-                for label, r in self.codex_state['profiles'].items():
+                for label, r in self.in_rotation('codex').items():
                     if label == self.codex_state['active']:
                         if live_busy is None:
                             try:
@@ -2238,7 +2301,7 @@ class Service:
                         remaining, reset, length = warm_window(*windows_of(r))
                         found.append(('codex', label, clock_idle(remaining, reset, now, length), reset))
             if self.warmup['claude'] and not self.enrolling:
-                for label, r in self.claude_state['profiles'].items():
+                for label, r in self.in_rotation('claude').items():
                     if (r.get('status') == 'OK' and not r.get('stale')
                             and (r.get('weekly') or {}).get('remaining_percent', 1) > 0):
                         remaining, reset, length = warm_window(*windows_of(r))
@@ -2460,9 +2523,6 @@ class Service:
         scheduled = config['time_enabled'] and local.minute in config['hourly_minutes'] and slot != self.last_slot
         current = metrics(self.rows.get(self.active), config, now)
         if not current:
-            self.pending = None
-            return None
-        if self.active not in config['participants']:
             self.pending = None
             return None
         live = gemini_windows(self.rows.get(self.active), config['family'])
@@ -2827,6 +2887,8 @@ class Service:
             return self.schedule_remove(params)
         if method == 'next.pick':
             return self.next_pick_set(params)
+        if method == 'rotation.set':
+            return self.rotation_set(params)
         if method == 'warmup.set':
             return self.warmup_set(params)
         raise QuotaError('METHOD_NOT_FOUND')
