@@ -79,7 +79,7 @@ class CodexAccounts:
         closed first, then reopened."""
         args = ['continue', thread, '--close-app'] + (['--model', model] if model else []) \
             + (['--prompt', prompt] if prompt else [])
-        proc = self._run(*args, timeout=120)
+        proc = self._run(*args, timeout=180)
         try:
             if proc.returncode:
                 raise ValueError()

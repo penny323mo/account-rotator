@@ -327,10 +327,24 @@ class WatchIO:
         return r.returncode == 0 and 'Working (' in r.stdout
 
     def type(self, target, text):
-        """Type a prompt into the Codex CLI in that tmux pane (queued after the running turn)."""
+        """Type a prompt into the Codex CLI in that tmux pane (queued after the running turn) and see that it left the
+        input box. Codex 0.180.0 takes an Enter right behind the text as part of a paste, so the prompt stayed there
+        unsent (2026-12-29 17:16): wait a moment first, and press it again while the text is still there."""
         from claude_remote import type_literal
         type_literal(target, text, 'tmux')
-        subprocess.run(['tmux', 'send-keys', '-t', target, 'Enter'], capture_output=True, timeout=10, check=True)
+        for _ in range(3):
+            time.sleep(1)
+            subprocess.run(['tmux', 'send-keys', '-t', target, 'Enter'], capture_output=True, timeout=10, check=True)
+            time.sleep(1)
+            if not self.unsent(target, text):
+                return
+        raise RuntimeError('prompt still in the input box')
+
+    def unsent(self, target, text):
+        r = subprocess.run(['tmux', 'capture-pane', '-p', '-t', target], capture_output=True, text=True)
+        box = next((l[1:].strip() for l in reversed(r.stdout.splitlines()) if l.startswith('›')), '')
+        first = text.strip().split('\n')[0].strip()[:20]
+        return bool(box) and (box.startswith(first) or box.startswith('[Pasted'))
 
     def release(self, target):
         # Esc first so a pop-up (e.g. "switch model?") is dismissed, never Enter; then Ctrl-C twice to quit.

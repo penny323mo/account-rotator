@@ -1,12 +1,14 @@
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 from quota import QuotaError
 import isolation  # noqa: F401  (no real Codex/agy helpers in tests)
+from codex_watch import WatchIO
 from service import Service
 from test_service import row
 
@@ -181,6 +183,53 @@ class CodexWatchTests(unittest.TestCase):
     def test_watches_survive_restart(self):
         self.add()
         self.assertEqual(self.service().status()['codex_watches'][-1]['status'], 'running')
+
+
+class FakeCodexPane:
+    """A Codex CLI 0.180.0 input box: Enter in the same moment as the typed text is taken as part of a paste."""
+    def __init__(self, rollout=None, enters_ignored=0):
+        self.box, self.sent, self.settled, self.enters_ignored, self.rollout = '', [], True, enters_ignored, rollout
+
+    def sleep(self, seconds):
+        self.settled = self.settled or seconds >= 0.5
+
+    def run(self, args, **kw):
+        out = ''
+        if args[1] == 'capture-pane':
+            out = '› an earlier prompt\n\n• OK\n\n────\n› ' + (self.box or 'Ask Codex to do anything') + '\n────\n  model'
+        elif args[-1] == 'Enter':
+            if self.settled and self.enters_ignored <= 0 and self.box:
+                self.sent.append(self.box)
+                self.box = ''
+                if self.rollout:
+                    with open(self.rollout, 'a') as f:
+                        f.write('{"type":"event_msg","payload":{"type":"task_started"}}\n')
+            self.enters_ignored -= 1
+        elif '-l' in args:
+            self.box += args[-1]
+            self.settled = False
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr='')
+
+
+class TypeIntoCodexTests(unittest.TestCase):
+    """2026-12-29 17:16:55: a prompt typed from the page stayed in Codex's input box, unsent."""
+    def type(self, pane, text='continue'):
+        with patch('codex_watch.subprocess.run', pane.run), patch('codex_watch.time.sleep', pane.sleep):
+            WatchIO().type('codex-continue:w', text)
+
+    def test_the_typed_prompt_is_sent(self):
+        pane = FakeCodexPane()
+        self.type(pane)
+        self.assertEqual((pane.sent, pane.box), (['continue'], ''))
+
+    def test_enter_is_pressed_again_when_the_text_is_still_there(self):
+        pane = FakeCodexPane(enters_ignored=1)
+        self.type(pane, 'line one\nline two')
+        self.assertEqual(pane.sent, ['line one\nline two'])
+
+    def test_text_that_stays_unsent_is_an_error(self):
+        with self.assertRaises(RuntimeError):
+            self.type(FakeCodexPane(enters_ignored=99))
 
 
 if __name__ == '__main__':

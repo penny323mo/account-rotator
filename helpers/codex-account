@@ -672,6 +672,50 @@ def wait_cli(thread, timeout=20):
     return False
 
 
+def turn_started(path, offset):
+    """A turn began in the rollout after that byte."""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return b'"task_started"' in f.read()
+
+
+def input_box(target):
+    """The text on Codex's input line (its placeholder when empty), or None while it is not on the screen."""
+    r = subprocess.run(["tmux", "capture-pane", "-p", "-t", target], capture_output=True, text=True)
+    return next((l[1:].strip() for l in reversed(r.stdout.splitlines()) if l.startswith("›")), None)
+
+
+def ensure_prompt(path, offset, target, prompt, grace=10, limit=45):
+    """See that the resumed CLI really started a turn. Codex 0.180.0 twice opened a thread and never sent the prompt it
+    was started with (2026-12-29 17:16, 17:18; why is not known), while the continue was reported as done. Once its
+    input line has been there for `grace` seconds without a turn, the prompt is typed instead. False: still nothing."""
+    deadline, ready = time.time() + limit, None
+    while time.time() < deadline:
+        if turn_started(path, offset):
+            return True
+        if ready is None and input_box(target) is not None:
+            ready = time.time()
+        if ready is not None and time.time() - ready >= grace:
+            break
+        time.sleep(1)
+    if ready is None:
+        return False
+    first = prompt.strip().split("\n")[0].strip()[:20]
+    if not (input_box(target) or "").startswith((first, "[Pasted")):
+        for i in range(0, len(prompt), 1000):  # tmux refuses a very long command
+            subprocess.run(["tmux", "send-keys", "-t", target, "-l", prompt[i:i + 1000]], capture_output=True)
+    for _ in range(3):
+        time.sleep(1)  # an Enter right behind the text counts as part of a paste
+        subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True)
+        for _ in range(4):
+            time.sleep(1)
+            if turn_started(path, offset):
+                return True
+        if not (input_box(target) or "").startswith((first, "[Pasted")):
+            break  # it left the input box; a second Enter would do nothing useful
+    return turn_started(path, offset)
+
+
 def cmd_continue(a):
     """Resume a thread in tmux. If ChatGPT had to be closed for it, it is reopened on every way out (success or
     error): an error after closing it once left the app closed for hours (2026-10-05 19:44, remote control lost)."""
@@ -717,6 +761,7 @@ def _continue(a, state):
     window = f"codex-{a.thread[-6:]}"
     exists = subprocess.run(["tmux", "has-session", "-t", TMUX_SESSION], capture_output=True).returncode == 0
     line, prompt_file = tmux_shell(cmd)
+    offset = os.path.getsize(path)
     launch = (["tmux", "new-window", "-d", "-t", TMUX_SESSION, "-n", window, "-c", plan["cwd"], line] if exists else
               ["tmux", "new-session", "-d", "-s", TMUX_SESSION, "-n", window, "-c", plan["cwd"], line])
     r = subprocess.run(launch, capture_output=True, text=True)
@@ -730,6 +775,8 @@ def _continue(a, state):
         # The CLI now owns the thread's writer lock, so the app can come back without touching it.
         wait_cli(a.thread)
         res["app_reopened"] = subprocess.run(["open", "-b", APP_ID]).returncode == 0
+    if not ensure_prompt(path, offset, res["tmux"], a.prompt):
+        sys.exit(f"ERROR: Codex opened the thread but did not take the prompt; see tmux attach -t {TMUX_SESSION}")
     out(res, a.json, f'resumed {a.thread} in {plan["cwd"]}\nwatch it: tmux attach -t {TMUX_SESSION}')
 
 
