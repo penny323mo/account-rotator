@@ -933,6 +933,12 @@ class Service:
         """Resume a thread picked in the dialog with the text, unless it is working elsewhere right now."""
         found = next((t for t in self.watch_io.recent_threads() if t['thread'] == thread), None)
         if not found:
+            path = self.watch_io.rollout(thread) if re.fullmatch(r'[0-9a-f-]{36}', str(thread)) else None
+            if path:
+                try:
+                    open(path, 'rb').close()
+                except PermissionError:
+                    raise QuotaError('THREAD_UNREADABLE') from None
             raise QuotaError('SESSION_GONE')
         if found['last'] == 'task_started':
             raise QuotaError('THREAD_BUSY')  # ChatGPT or another CLI is working on it: two writers otherwise
@@ -2005,8 +2011,18 @@ class Service:
         for w in running:
             io = self.watch_io
             path = io.rollout(w['thread'])
-            last, message = io.turn(path, w.get('offset', 0)) if path else (None, None)
             alive = io.cli_alive(w['thread'])
+            try:
+                last, message = io.turn(path, w.get('offset', 0)) if path else (None, None)
+            except OSError:  # e.g. moved to an external disk macOS does not let the service read (2026-12-29)
+                last, message = None, None
+                if not w.get('unreadable'):
+                    with self.lock:
+                        w['unreadable'] = True
+                        self.save_watches()
+                        self.event('codex_unreadable', project=w['project'])
+                    if self.config['notify']:
+                        self.notifier(f"讀唔到 Codex 對話檔：{w['project']}。佢做完或者撞額度，rotator 都唔會知。")
             if alive and (last not in ('task_complete', 'task_failed', 'task_error') or io.cli_busy(w['tmux'])):
                 self.codex_watch_progress(w, path)
                 continue

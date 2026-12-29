@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import types
@@ -71,6 +72,41 @@ class CodexWatchTests(unittest.TestCase):
         w = self.watch()
         self.assertEqual((w['thread'], w['project'], w['status']), (TID, 'my-project', 'running'))
         self.assertEqual(self.s.events[-1]['kind'], 'codex_continue_started')
+
+    def test_a_conversation_it_may_not_read_does_not_stop_the_other_watches(self):
+        """2026-12-29: a rollout moved to an external disk the background service may not read."""
+        self.add()
+        other = TID[:-1] + '7'
+        self.s.call('codex.watch.add', {'thread': other, 'cwd': '/p/other', 'tmux': 'codex-continue:codex-other'})
+        self.io.rollout = lambda thread: '/x/blocked.jsonl' if thread == TID else '/x/rollout.jsonl'
+        real = self.io.turn
+
+        def turn(path, start=0):
+            if path == '/x/blocked.jsonl':
+                raise PermissionError(1, 'Operation not permitted')
+            return real(path, start)
+        self.io.turn = turn
+        self.io.state.update(last='task_complete', message='done')
+        self.io.busy = False
+        self.s.check_codex_watches()
+        blocked, fine = self.s.status()['codex_watches'][-2:]
+        self.assertEqual((blocked['status'], fine['status']), ('running', 'done'))
+        self.io.alive = True
+        self.s.check_codex_watches()
+        self.assertEqual([e['kind'] for e in self.s.events].count('codex_unreadable'), 1)  # said once
+        self.assertTrue(any('讀唔到' in n for n in self.notes))
+        self.io.alive = False
+        self.s.check_codex_watches()
+        self.assertEqual(self.s.status()['codex_watches'][-2]['status'], 'interrupted')
+
+    def test_sending_to_a_conversation_it_may_not_read_says_so(self):
+        path = os.path.join(self.temp.name, 'blocked.jsonl')
+        open(path, 'w').close()
+        os.chmod(path, 0)
+        self.io.recent_threads = lambda: []
+        self.io.rollout = lambda thread: path
+        with self.assertRaisesRegex(QuotaError, 'THREAD_UNREADABLE'):
+            self.s.call('codex.continue.now', {'session': TID, 'text': 'next'})
 
     def test_rejects_bad_thread_id(self):
         with self.assertRaises(QuotaError):
