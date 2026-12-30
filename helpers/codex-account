@@ -552,15 +552,23 @@ def codex_index(name, sql, *args):
              if re.fullmatch(name + r"_\d+", p.stem)]
     if not files:
         return []
-    db = None
-    try:
-        db = sqlite3.connect(f"{max(files)[1].resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-        return db.execute(sql, args).fetchall()
-    except sqlite3.Error:
-        return []
-    finally:
-        if db:
-            db.close()
+    path = max(files)[1].resolve()
+    for _ in range(5):
+        # Codex deletes the -wal file when it closes, and SQLite then refuses a read-only open; everything is in the
+        # main file by then.
+        closed = "" if os.path.exists(f"{path}-wal") else "&immutable=1"
+        db = None
+        try:
+            db = sqlite3.connect(f"{path.as_uri()}?mode=ro{closed}", uri=True, timeout=2)
+            return db.execute(sql, args).fetchall()
+        except sqlite3.Error as e:
+            if "no such" in str(e):
+                break
+            time.sleep(0.1)  # Codex was just opening or closing it
+        finally:
+            if db:
+                db.close()
+    return []
 
 
 def indexed_plan(path):

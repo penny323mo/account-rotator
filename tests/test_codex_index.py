@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import sqlite3
@@ -90,6 +91,25 @@ class UnreadableRolloutTests(unittest.TestCase):
                                           ('commandExecution', ''), ('agentMessage', '二')]):
             self.item(n, kind, text)
         self.assertEqual(self.io.last_output(TID)[0], '一\n\n二')
+
+    def close_codex(self):
+        """Codex closed: its SQLite files are in WAL mode and the -wal / -shm beside them are gone."""
+        self.db.close()
+        for name in ('state_5.sqlite', 'thread_history_1.sqlite'):
+            with contextlib.closing(sqlite3.connect(self.home / name)) as db:
+                db.execute('pragma journal_mode=wal')
+                db.execute('create table if not exists closing (x)')
+                db.commit()
+                db.execute('pragma wal_checkpoint(truncate)')
+            for end in ('-wal', '-shm'):
+                (self.home / (name + end)).unlink(missing_ok=True)
+
+    def test_it_is_still_found_while_codex_is_closed(self):
+        # 2026-12-30 19:01: the switch that followed the limit found nothing to continue
+        self.turn(1, 'failed', {'message': "You’ve hit your usage limit."}, 6)
+        self.close_codex()
+        self.assertEqual([t['thread'] for t in self.io.interrupted_threads()], [TID])
+        self.assertEqual([p.name for p in self.home.glob('*-wal')], [])  # Codex's folder is left as it was
 
     def test_a_thread_the_index_does_not_know_stays_unreadable(self):
         self.db.execute('delete from thread_turns')

@@ -1030,6 +1030,19 @@ class UnreadableThreadTests(ContinueTests.__base__):
         self.assertTrue(m.turn_started(self.path, 100))
         self.assertFalse(m.turn_started(self.path, 101))
 
+    def test_it_is_still_known_while_codex_is_closed(self):
+        self.index({'type': 'disabled'})
+        for name in ('state_5.sqlite', 'thread_history_1.sqlite'):  # closed: WAL mode, no -wal / -shm beside it
+            with contextlib.closing(sqlite3.connect(self.live / name)) as db:
+                db.execute('pragma journal_mode=wal')
+                db.execute('create table closing (x)')
+                db.commit()
+                db.execute('pragma wal_checkpoint(truncate)')
+            for end in ('-wal', '-shm'):
+                (self.live / (name + end)).unlink(missing_ok=True)
+        self.assertEqual(m.thread_plan(self.path)['cwd'], '/work/racer')
+        self.assertTrue(m.turn_started(self.path, 100))
+
     def test_a_thread_codex_does_not_know_is_an_error(self):
         with self.assertRaises(PermissionError):
             m.thread_plan(self.path)

@@ -3,6 +3,7 @@ macOS refuses a background service the files on an external disk (2026-12-29). R
 import json
 import re
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,11 +27,19 @@ class CodexIndex:
                  if (m := re.fullmatch(name + r'_(\d+)\.sqlite', p.name))]
         if not files:
             return []
-        try:
-            with closing(sqlite3.connect(f'file:{quote(str(max(files)[1]))}?mode=ro', uri=True, timeout=2)) as db:
-                return db.execute(sql, args).fetchall()
-        except sqlite3.Error:
-            return []
+        path = max(files)[1]
+        for _ in range(5):
+            # Codex deletes the -wal file when it closes, and SQLite then refuses a read-only open; everything is in the
+            # main file by then (2026-12-30 19:01 the switch closed Codex and found no thread to continue).
+            closed = '' if Path(f'{path}-wal').exists() else '&immutable=1'
+            try:
+                with closing(sqlite3.connect(f'file:{quote(str(path))}?mode=ro{closed}', uri=True, timeout=2)) as db:
+                    return db.execute(sql, args).fetchall()
+            except sqlite3.Error as e:
+                if 'no such' in str(e):
+                    break
+                time.sleep(0.1)  # Codex was just opening or closing it
+        return []
 
     def meta(self, thread):
         """Like the first line of the conversation file, plus the model; None when Codex does not know the thread."""
