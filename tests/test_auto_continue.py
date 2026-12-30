@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 from quota import QuotaError, stamp
+from codex_watch import WatchIO
 import isolation  # noqa: F401  (no real Codex/agy helpers in tests)
 from service import Service, reset_epoch
 from test_service import row
@@ -26,6 +27,7 @@ class AutoContinueTests(unittest.TestCase):
         self.codex.use.side_effect = lambda label: {'selected': label, 'previous': None, 'codex_running': [], 'app_reopened': True}
         self.codex.continue_thread.return_value = {'tmux': 'codex-continue:codex-01e106', 'watched': True}
         self.io = Mock()
+        self.io.meta.side_effect = WatchIO(self.temp.name).meta
         self.io.interrupted_threads.return_value = [{'thread': T1, 'model': 'gpt-6-astra', 'cwd': '/work/my-project'}]
         self.io.codex_working.return_value = []
         profiles = Mock(list=Mock(return_value={'A': {}}), active=Mock(return_value='A'))
@@ -94,6 +96,7 @@ class ContinueNowTests(unittest.TestCase):
         self.codex.continue_thread.return_value = {'tmux': 'codex-continue:codex-01e106', 'watched': True}
         self.codex.app_running.return_value = False
         self.io = Mock()
+        self.io.meta.side_effect = WatchIO(self.temp.name).meta
         self.io.stopped_threads.return_value = [{'thread': T1, 'model': 'gpt-6-astra', 'at': 1.0,
                                                  'cwd': '/work/shop-app'}]
         self.s = Service(self.temp.name, Mock(list=Mock(return_value={}), active=Mock(return_value=None)), Mock(),

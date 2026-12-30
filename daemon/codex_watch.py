@@ -8,6 +8,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from codex_index import CodexIndex, thread_of
+
 
 CITATION = re.compile(r'<oai-mem-citation>.*?</oai-mem-citation>', re.S)
 
@@ -62,11 +64,33 @@ class WatchIO:
     def __init__(self, codex_home=None, claude_home=None):
         self.codex_home = Path(codex_home or os.environ.get('CODEX_HOME') or Path.home() / '.codex')
         self.claude_home = Path(claude_home or os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+        self.index = CodexIndex(self.codex_home)  # for conversation files the service may not open
         self._turns = {}  # path -> (bytes parsed, last turn event, final message)
 
     def rollout(self, thread):
         matches = glob.glob(str(self.codex_home / 'sessions' / '*' / '*' / '*' / f'rollout-*-{thread}.jsonl'))
         return max(matches, key=os.path.getmtime) if matches else None
+
+    def meta(self, path):
+        """The thread's first line: id, cwd, parent, where it was started."""
+        try:
+            with open(path) as f:
+                return json.loads(f.readline()).get('payload') or {}
+        except PermissionError:
+            meta = self.index.meta(thread_of(path))
+            if not meta:
+                raise
+            return meta
+
+    def indexed_turn(self, path, start=0):
+        """(last turn event, final message, error, ended at) from Codex's index, when the file may not be opened (call it
+        in the except branch: a thread the index does not know raises that PermissionError again)."""
+        if not self.index.meta(thread_of(path)):
+            raise
+        last, message, error, at = self.index.turn(thread_of(path), start)
+        if last == 'failed':
+            last = 'task_failed' if usage_limit(error) else 'task_error'
+        return last, message, error, at
 
     def size(self, path):
         return os.path.getsize(path)
@@ -76,6 +100,10 @@ class WatchIO:
         what was written from byte `start` on (a resumed thread: not the turn that ended before it).
         Incremental: remembers how far each file was read and only parses appended complete lines,
         so a long turn (hundreds of MB of tool output after task_started) is never misread as idle."""
+        try:
+            open(path, 'rb').close()
+        except PermissionError:
+            return self.indexed_turn(path, start)[:2]
         size = os.path.getsize(path)
         key = (path, start)
         offset, last, message = self._turns.get(key, (start, None, None))
@@ -157,8 +185,7 @@ class WatchIO:
         for path in self.recent_rollouts(max_age):
             try:
                 age = now - os.path.getmtime(path)
-                with open(path) as f:
-                    meta = json.loads(f.readline()).get('payload') or {}
+                meta = self.meta(path)
                 if meta.get('parent_thread_id') or not meta.get('id'):
                     continue
                 last, message = self.turn(path)
@@ -173,10 +200,13 @@ class WatchIO:
         return found
 
     def limit_hit(self, path):
-        """The thread's last rate-limit report shows a window used up."""
-        with open(path, 'rb') as f:
-            f.seek(max(0, os.path.getsize(path) - 256 * 1024))
-            lines = f.read().splitlines()
+        """The thread's last rate-limit report shows a window used up (Codex's index does not keep these reports)."""
+        try:
+            with open(path, 'rb') as f:
+                f.seek(max(0, os.path.getsize(path) - 256 * 1024))
+                lines = f.read().splitlines()
+        except PermissionError:
+            return False
         for line in reversed(lines):
             if b'"rate_limits"' not in line:
                 continue
@@ -216,15 +246,15 @@ class WatchIO:
         found, names = [], self.thread_names()
         for path in self.recent_rollouts(max_age):
             try:
-                with open(path) as f:
-                    meta = json.loads(f.readline()).get('payload') or {}
+                meta = self.meta(path)
                 if meta.get('parent_thread_id') or not meta.get('id'):
                     continue
                 last = self.turn(path)[0]
-                at = self.stopped_at(path) if last in ('task_complete', 'task_failed', 'task_error') \
+                at = self.stopped_at(path) if last in ('task_complete', 'task_failed', 'task_error', 'turn_aborted') \
                     else os.path.getmtime(path)
                 found.append({'thread': meta['id'], 'cwd': meta.get('cwd'), 'last': last, 'at': at,
                               'name': names.get(meta['id']),
+                              'automation': meta.get('thread_source') == 'automation',
                               'error': self.turn_error(path) if last == 'task_error' else None})
             except (OSError, ValueError):
                 continue
@@ -235,8 +265,7 @@ class WatchIO:
         found = []
         for path in self.recent_rollouts(max_age):
             try:
-                with open(path) as f:
-                    meta = json.loads(f.readline()).get('payload') or {}
+                meta = self.meta(path)
                 if meta.get('parent_thread_id') or not meta.get('id') or self.turn(path)[0] != 'task_failed':
                     continue
                 found.append({'thread': meta['id'], 'cwd': meta.get('cwd'), 'model': self.thread_model(path),
@@ -247,9 +276,12 @@ class WatchIO:
 
     def turn_error(self, path):
         """The error message the last turn ended on (its task_complete line), or None."""
-        with open(path, 'rb') as f:
-            f.seek(max(0, os.path.getsize(path) - 256 * 1024))
-            lines = f.read().splitlines()
+        try:
+            with open(path, 'rb') as f:
+                f.seek(max(0, os.path.getsize(path) - 256 * 1024))
+                lines = f.read().splitlines()
+        except PermissionError:
+            return str((self.indexed_turn(path)[2] or {}).get('message') or '') or None
         for line in reversed(lines):
             if b'"task_complete"' in line:
                 try:
@@ -260,13 +292,16 @@ class WatchIO:
         return None
 
     def stopped_at(self, path):
-        """When the last turn ended (its task_complete line), not the file's mtime: ChatGPT writes to a thread just
-        by opening it."""
-        with open(path, 'rb') as f:
-            f.seek(max(0, os.path.getsize(path) - 256 * 1024))
-            lines = f.read().splitlines()
+        """When the last turn ended (its task_complete / turn_aborted line), not the file's mtime: ChatGPT writes to a
+        thread just by opening it."""
+        try:
+            with open(path, 'rb') as f:
+                f.seek(max(0, os.path.getsize(path) - 256 * 1024))
+                lines = f.read().splitlines()
+        except PermissionError:
+            return self.indexed_turn(path)[3] or os.path.getmtime(path)
         for line in reversed(lines):
-            if b'"task_complete"' in line:
+            if b'"task_complete"' in line or b'"turn_aborted"' in line:
                 try:
                     return timestamp_of(json.loads(line).get('timestamp'))
                 except ValueError:
@@ -279,9 +314,14 @@ class WatchIO:
         path = self.rollout(thread)
         if not path:
             return None, None
-        with open(path, 'rb') as f:
-            f.seek(max(0, os.path.getsize(path) - tail))
-            lines = f.read().splitlines()
+        try:
+            with open(path, 'rb') as f:
+                f.seek(max(0, os.path.getsize(path) - tail))
+                lines = f.read().splitlines()
+        except PermissionError:
+            texts, at = self.index.last_output(thread)
+            texts = [t for t in (CITATION.sub('', t).strip() for t in texts) if t]
+            return ('\n\n'.join(reversed(texts)), at) if texts else (None, None)
         texts, at = [], None
         for line in reversed(lines):
             if b'"message"' not in line:
@@ -304,6 +344,10 @@ class WatchIO:
         return ('\n\n'.join(reversed(texts)), at) if texts else (None, None)
 
     def thread_model(self, path):
+        try:
+            open(path, 'rb').close()
+        except PermissionError:
+            return self.meta(path).get('model')
         model = None
         with open(path, 'rb') as f:
             f.seek(max(0, os.path.getsize(path) - 2 * 1024 * 1024))

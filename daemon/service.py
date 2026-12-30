@@ -710,7 +710,8 @@ class Service:
             with self.lock:
                 target = self.codex_current_target()
                 running = {w['thread'] for w in self.codex_watches if w['status'] == 'running'}
-            for t in sorted(self.watch_io.recent_threads(), key=lambda t: -(t.get('at') or 0)):
+            threads = sorted(self.watch_io.recent_threads(), key=lambda t: -(t.get('at') or 0))
+            for t in threads:
                 state = ('running' if t['thread'] in running else 'stopped' if t['last'] == 'task_failed'
                          else 'error' if t['last'] == 'task_error'
                          else 'busy' if t['last'] == 'task_started' else 'idle')
@@ -718,6 +719,11 @@ class Service:
                 items.append({'id': t['thread'], 'state': state, 'at': t.get('at'), 'project': project,
                               'name': t.get('name')})
             default = target and target['thread']
+            if target and not target['running']:
+                # Another project worked after it: that one is meant (2026-12-30 18:36 the picker still offered the
+                # one continued that morning). Not a scheduled run, nor one ChatGPT only opened (no turn).
+                default = next((t['thread'] for t in threads if t['thread'] == default or
+                                (t['last'] not in (None, 'task_started') and not t.get('automation'))), default)
         elif provider == 'claude':
             target = self.claude_current_target()
             for record, hit, at in sorted(self.relinker.sessions(), key=lambda x: -(x[2] or 0)):
@@ -885,8 +891,7 @@ class Service:
         """(cwd, model) of a thread, from its rollout."""
         try:
             path = self.watch_io.rollout(thread)
-            with open(path) as f:
-                meta = json.loads(f.readline()).get('payload') or {}
+            meta = self.watch_io.meta(path)
             return meta.get('cwd'), self.watch_io.thread_model(path)
         except Exception:
             return None, None
@@ -895,8 +900,7 @@ class Service:
         """A thread opened in the ChatGPT app that no CLI holds now: only the app can continue it in place. A CLI
         resume would take it over (the phone cannot reconnect to it) and closes the app."""
         try:
-            with open(self.watch_io.rollout(thread)) as f:
-                meta = json.loads(f.readline()).get('payload') or {}
+            meta = self.watch_io.meta(self.watch_io.rollout(thread))
             return meta.get('originator') == 'Codex Desktop' and not self.watch_io.cli_alive(thread)
         except Exception:
             return False

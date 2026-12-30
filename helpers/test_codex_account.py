@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
 import stat
 import tempfile
 import types
@@ -619,6 +620,12 @@ class ResetTests(Base):
 
 
 class ContinueTests(Base):
+    def setUp(self):
+        super().setUp()
+        delivered = patch.object(m, 'ensure_prompt', return_value=True)  # PromptDeliveryTests covers it
+        self.ensure_prompt = delivered.start()
+        self.addCleanup(delivered.stop)
+
     TID = '01a0aa3c-1e93-79e1-89ea-c83e3001e106'
 
     def write_thread(self, events):
@@ -663,6 +670,25 @@ class ContinueTests(Base):
             cmd = m.resume_command(self.plan(), self.TID, 'continue')
             self.assertNotIn('--add-dir', cmd)
             self.assertEqual('sandbox_workspace_write.writable_roots=["/work/shared"]' in cmd, kept, sandbox)
+
+    def test_resumed_cli_never_stops_on_the_update_screen(self):
+        self.write_thread([self.context(), self.settings()])
+        cmd = m.resume_command(self.plan(), self.TID, 'continue')
+        self.assertIn('check_for_update_on_startup=false', cmd)
+
+    def test_project_is_trusted_once_so_the_trust_question_never_takes_the_prompt(self):
+        # 2026-11-26 01:14 Codex CLI 0.167 asked "Trust this folder?" and three prompts were lost
+        import tempfile
+        home = tempfile.mkdtemp()
+        with open(os.path.join(home, 'config.toml'), 'w') as f:
+            f.write('model = "gpt-6-astra"\n\n[projects."/work/other"]\ntrust_level = "trusted"\n')
+        self.assertTrue(m.ensure_trusted('/work/proj', home))
+        self.assertFalse(m.ensure_trusted('/work/proj', home))
+        self.assertFalse(m.ensure_trusted('/work/other', home))
+        with open(os.path.join(home, 'config.toml')) as f:
+            text = f.read()
+        self.assertTrue(text.startswith('model = "gpt-6-astra"'))
+        self.assertEqual(text.count('[projects."/work/proj"]\ntrust_level = "trusted"'), 1)
 
     def test_later_turn_context_overrides_older_settings(self):
         self.write_thread([self.settings(), self.context(sandbox='workspace-write', model='gpt-6-sol', effort='high')])
@@ -768,6 +794,17 @@ class ContinueTests(Base):
             with self.assertRaises(SystemExit):
                 self.run_continue(close_app=True)
         run.assert_not_called()
+
+    def test_a_prompt_that_never_arrived_is_an_error(self):
+        self.ensure_prompt.return_value = False
+        self.write_thread([self.settings()])
+        with patch.object(m, 'app_running', return_value=False), patch.object(m.os.path, 'isdir', return_value=True), \
+             patch.object(m, 'thread_busy', return_value=False), patch.object(m, 'notify_rotator', return_value=True), \
+             patch.object(m, 'ensure_trusted', return_value=False), \
+             patch.object(m.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0, stdout='', stderr='')):
+            with self.assertRaises(SystemExit) as e:
+                self.run_continue()
+        self.assertIn('did not take the prompt', str(e.exception))
 
     def test_launches_in_tmux_window_in_project_dir(self):
         self.write_thread([self.settings(), self.context(), self.event('turn_aborted')])
@@ -892,6 +929,110 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(m.classify('... CODEX_ACCOUNT_SMOKE_OK ...'), 'PASS')
         self.assertEqual(m.classify("You've hit your usage limit. Try again later."), 'PROFILE_ACTIVATED_BUT_ACCOUNT_UNAVAILABLE')
         self.assertEqual(m.classify('unexpected crash'), 'FAIL')
+
+
+class FakeCodexPane:
+    """A Codex CLI 0.180.0 input box: Enter in the same moment as the typed text is taken as part of a paste."""
+    def __init__(self, rollout=None, enters_ignored=0):
+        self.box, self.sent, self.settled, self.enters_ignored, self.rollout = '', [], True, enters_ignored, rollout
+
+    def sleep(self, seconds):
+        self.settled = self.settled or seconds >= 0.5
+
+    def run(self, args, **kw):
+        out = ''
+        if args[1] == 'capture-pane':
+            out = '› an earlier prompt\n\n• OK\n\n────\n› ' + (self.box or 'Ask Codex to do anything') + '\n────\n  model'
+        elif args[-1] == 'Enter':
+            if self.settled and self.enters_ignored <= 0 and self.box:
+                self.sent.append(self.box)
+                self.box = ''
+                if self.rollout:
+                    with open(self.rollout, 'a') as f:
+                        f.write('{"type":"event_msg","payload":{"type":"task_started"}}\n')
+            self.enters_ignored -= 1
+        elif '-l' in args:
+            self.box += args[-1]
+            self.settled = False
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr='')
+
+
+class PromptDeliveryTests(unittest.TestCase):
+    """2026-12-29 17:16 and 17:18: the resumed CLI opened the thread but never sent the prompt it was started with."""
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = os.path.join(d.name, 'rollout.jsonl')
+        Path(self.path).write_text('{"type":"event_msg","payload":{"type":"task_started"}}\n')  # an old turn
+        self.offset = os.path.getsize(self.path)
+        self.now = 0
+
+    def deliver(self, pane, prompt='continue'):
+        def sleep(seconds):
+            self.now += seconds
+            pane.sleep(seconds)
+        with patch.object(m.subprocess, 'run', pane.run), patch.object(m.time, 'sleep', sleep), \
+             patch.object(m.time, 'time', lambda: self.now):
+            return m.ensure_prompt(self.path, self.offset, 'codex-continue:w', prompt)
+
+    def test_a_prompt_the_cli_dropped_is_typed_once(self):
+        pane = FakeCodexPane(self.path)
+        self.assertTrue(self.deliver(pane))
+        self.assertEqual(pane.sent, ['continue'])
+
+    def test_a_prompt_that_went_through_is_not_sent_again(self):
+        with open(self.path, 'a') as f:
+            f.write('{"type":"event_msg","payload":{"type":"task_started"}}\n')
+        pane = FakeCodexPane(self.path)
+        self.assertTrue(self.deliver(pane))
+        self.assertEqual((pane.sent, pane.box), ([], ''))
+
+    def test_a_cli_that_never_takes_it_is_reported(self):
+        pane = FakeCodexPane(self.path, enters_ignored=99)
+        self.assertFalse(self.deliver(pane))
+
+
+class UnreadableThreadTests(ContinueTests.__base__):
+    """2026-12-30: the rotator's service may not open a conversation moved to an external disk, so its continue failed."""
+    TID = '01a215f2-9787-7b83-8a0f-1992d4e0bd19'
+
+    def setUp(self):
+        super().setUp()
+        day = self.live / 'sessions' / '2026' / '11' / '26'
+        day.mkdir(parents=True)
+        self.path = day / f'rollout-2026-11-26T11-42-29-{self.TID}.jsonl'
+        self.path.write_text('x')
+        os.chmod(self.path, 0)
+        self.addCleanup(os.chmod, self.path, 0o600)
+
+    def index(self, policy):
+        with contextlib.closing(sqlite3.connect(self.live / 'state_5.sqlite')) as db, db:
+            db.execute('create table threads (id, cwd, sandbox_policy, approval_mode, model, reasoning_effort, originator)')
+            db.execute('insert into threads values (?,?,?,?,?,?,?)', (self.TID, '/work/racer', json.dumps(policy), 'never',
+                                                                     'gpt-6.3-astra', 'high', 'Codex Desktop'))
+        with contextlib.closing(sqlite3.connect(self.live / 'thread_history_1.sqlite')) as db, db:
+            db.execute('create table thread_turns (thread_id, rollout_ordinal, status, rollout_byte_offset)')
+            db.execute('insert into thread_turns values (?,1,?,100)', (self.TID, 'inProgress'))
+
+    def test_its_plan_comes_from_codex_s_own_index(self):
+        self.index({'type': 'disabled'})
+        plan = m.thread_plan(self.path)
+        self.assertEqual((plan['cwd'], plan['sandbox'], plan['approval'], plan['model'], plan['effort'], plan['running']),
+                         ('/work/racer', 'danger-full-access', 'never', 'gpt-6.3-astra', 'high', True))
+
+    def test_permissions_it_cannot_tell_are_never_guessed(self):
+        self.index({'type': 'managed', 'file_system': {}})
+        with self.assertRaises(SystemExit):
+            m.thread_plan(self.path)
+
+    def test_a_turn_that_began_after_the_resume_is_seen(self):
+        self.index({'type': 'disabled'})
+        self.assertTrue(m.turn_started(self.path, 100))
+        self.assertFalse(m.turn_started(self.path, 101))
+
+    def test_a_thread_codex_does_not_know_is_an_error(self):
+        with self.assertRaises(PermissionError):
+            m.thread_plan(self.path)
 
 
 if __name__ == '__main__':

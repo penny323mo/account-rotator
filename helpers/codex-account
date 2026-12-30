@@ -15,7 +15,7 @@ Mechanism (verified against openai/codex source, codex-cli 0.156.1, macOS):
   Secrets move only through `security -i` stdin and the 0600 auth.json; never argv, stdout or logs.
   Metadata stores labels + hashed ids only.
 """
-import argparse, base64, fcntl, glob, hashlib, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, uuid, zlib
+import argparse, base64, fcntl, glob, hashlib, json, os, re, shlex, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time, uuid, zlib
 import urllib.error, urllib.request
 from pathlib import Path
 
@@ -545,8 +545,56 @@ def find_rollout(thread_id):
     return Path(max(matches, key=os.path.getmtime)) if matches else None
 
 
+def codex_index(name, sql, *args):
+    """Rows of Codex's own newest <name>_<version>.sqlite (read only): what it noted about a thread whose rollout may not
+    be opened. macOS refuses the rotator's background service the files on an external disk (2026-12-30)."""
+    files = [(int(p.stem.rsplit("_", 1)[1]), p) for p in live_home().glob(f"{name}_*.sqlite")
+             if re.fullmatch(name + r"_\d+", p.stem)]
+    if not files:
+        return []
+    db = None
+    try:
+        db = sqlite3.connect(f"{max(files)[1].resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+        return db.execute(sql, args).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if db:
+            db.close()
+
+
+def indexed_plan(path):
+    """thread_plan from Codex's index, or None when it does not know the thread. Permissions that do not translate into
+    a -s mode are an error: a guess could give the thread more than it had."""
+    thread = path.stem[-36:]
+    rows = codex_index("state", "select cwd, sandbox_policy, approval_mode, model, reasoning_effort, originator "
+                       "from threads where id = ?", thread)
+    if not rows:
+        return None
+    cwd, policy, approval, model, effort, originator = rows[0]
+    try:
+        policy = json.loads(policy)
+    except ValueError:
+        policy = {}
+    sandbox = {"disabled": "danger-full-access"}.get(policy.get("type"), policy.get("type"))
+    if sandbox not in ("danger-full-access", "workspace-write", "read-only"):
+        sys.exit(f"ERROR: may not read thread {thread}, and its permissions cannot be told from Codex's index")
+    last = codex_index("thread_history", "select status from thread_turns where thread_id = ? "
+                       "order by rollout_ordinal desc limit 1", thread)
+    return {"cwd": cwd, "roots": policy.get("writable_roots") or [], "approval": approval, "sandbox": sandbox,
+            "model": model, "effort": effort, "running": bool(last) and last[0][0] == "inProgress",
+            "originator": originator}
+
+
 def thread_plan(path):
     """Project, permissions and model of a thread, taken from its own rollout; later records win."""
+    try:
+        open(path).close()
+    except PermissionError:
+        plan = indexed_plan(Path(path))
+        if not plan:
+            raise
+        return plan
     plan = {"cwd": None, "roots": [], "approval": None, "sandbox": None, "model": None, "effort": None,
             "running": False, "originator": None}
     with open(path) as f:
@@ -674,9 +722,13 @@ def wait_cli(thread, timeout=20):
 
 def turn_started(path, offset):
     """A turn began in the rollout after that byte."""
-    with open(path, "rb") as f:
-        f.seek(offset)
-        return b'"task_started"' in f.read()
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            return b'"task_started"' in f.read()
+    except PermissionError:
+        return bool(codex_index("thread_history", "select 1 from thread_turns where thread_id = ? "
+                                "and rollout_byte_offset >= ? limit 1", Path(path).stem[-36:], offset))
 
 
 def input_box(target):
