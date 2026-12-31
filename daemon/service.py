@@ -15,7 +15,7 @@ from broker import NOT_SWITCHED, RETRY_AFTER, Broker, atomic_json, working
 from codex import CodexAccounts
 from codex_watch import WatchIO, timestamp_of
 from claude import ClaudeAccounts
-from claude_remote import PICKUP, Relinker
+from claude_remote import OWNER_TITLES, PICKUP, Relinker
 from agy_continue import AgyContinue
 import gemini_app
 from enroll import AccountAdder
@@ -1298,7 +1298,8 @@ class Service:
         """Codex threads and Claude sessions that stopped on an error other than the usage limit (the model at
         capacity, a connection lost, a login that expired, ...) look finished from outside; each such stop is reported
         once (codex_session_error / claude_session_error, with a notification). Only stops of the last hour: an old
-        one found after a restart is not news. Then each gets "continue" again (error_retry)."""
+        one found after a restart is not news. Then each gets "continue" again (error_retry): after a while, or at once
+        when Claude Code only waits for a message to ask about the switched account (see claude_answer_owner)."""
         found = []  # (report key, kind, name, label, text, provider, session, stopped at, retry item)
         for t in self.watch_io.recent_threads(max_age=window):
             if t['last'] == 'task_error' and now - (t.get('at') or 0) <= window:
@@ -1318,6 +1319,8 @@ class Service:
                 project = record.get('name') or os.path.basename((record.get('cwd') or '').rstrip('/'))
                 found.append((f"claude:{record['sessionId']}:{error['uuid']}", 'claude_session_error', 'Claude', project,
                               error['text'] or error.get('error') or '', 'claude', record['sessionId'], at, record))
+        def wait(text):
+            return 0 if OWNER_TITLES[0] in text else ERROR_RETRY_AFTER
         with self.lock:
             new = [f for f in found if f[0] not in self.session_errors]
             for key, kind, name, label, text, provider, session, *_ in new:
@@ -1327,7 +1330,7 @@ class Service:
                 if self.config['notify']:
                     self.notifier(f"{name} 喺 {label} 出錯停咗：{text[:120] or '未知錯誤'}。工作未完成，" +
                                   ("請喺 ChatGPT app 撳 continue 接返。" if app else
-                                   f"{ERROR_RETRY_AFTER // 60} 分鐘後會自動再送 continue。"))
+                                   (f"{wait(text) // 60} 分鐘後" if wait(text) else '即刻') + "會自動再送 continue。"))
             if new or any(now - v > 2 * 86400 for v in self.session_errors.values()):
                 self.session_errors = {k: v for k, v in self.session_errors.items() if now - v <= 2 * 86400}
                 self.save_session_errors()
@@ -1335,7 +1338,7 @@ class Service:
             for k in [k for k in self.error_retries if k not in stopped]:
                 del self.error_retries[k]  # it moved on (answered, or someone typed): a later error starts again
         for key, kind, name, label, text, provider, session, at, item in found:
-            if now - at >= ERROR_RETRY_AFTER and session not in in_app:
+            if now - at >= wait(text) and session not in in_app:
                 self.error_retry(provider, session, key, label, item, now)
 
     def error_retry(self, provider, session, stop, label, item, now):

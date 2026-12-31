@@ -430,6 +430,24 @@ class ClaudeAutoContinueTests(ClaudeServiceTests.__base__):
         self.assertIn('claude_session_error', self.kinds())
         self.assertIn('claude_errorretry', self.kinds())
 
+    def test_a_session_refused_for_its_old_account_gets_continue_at_once(self):
+        # 2026-12-31 15:43: switched mid-turn, it stood still for 7 minutes waiting for a message to ask its question
+        from datetime import datetime, timezone
+        self.s.refresh_claude(0)
+        self.wait_idle()
+        self.s.relinker.resume.reset_mock()
+        self.s.notifier = Mock()
+        stopped = datetime.fromtimestamp(time.time() - 5, timezone.utc).isoformat()
+        self.s.watch_io = Mock(recent_threads=Mock(return_value=[]))
+        self.s.relinker.sessions = Mock(return_value=[(self.record, False, 0)])
+        self.s.relinker.last_error.return_value = {
+            'uuid': 'api-err', 'error': 'x', 'timestamp': stopped,
+            'text': 'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.'}
+        self.s.check_session_errors(time.time())
+        self.wait_idle()
+        self.s.relinker.resume.assert_called_once_with(self.record)
+        self.assertIn('即刻', self.s.notifier.call_args_list[0][0][0])
+
     def test_no_answer_for_half_an_hour_is_reported(self):
         self.s.relinker.last_reply = Mock(return_value=('err-1', True))
         self.s.refresh_claude(0)

@@ -274,7 +274,7 @@ class SystemIO:
                 continue
             if d.get('type') == 'system' and isinstance(d.get('content'), str) and 'Remote Control' in d['content']:
                 out.append((at, d['content']))
-        return out
+        return sorted(out, key=lambda line: line[0])  # a session relinked mid-turn writes them out of order
 
     def reachable(self):
         """Anthropic answers (any reply but 403: a network edge refusing is what dropped the links)."""

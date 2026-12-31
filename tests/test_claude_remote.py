@@ -1,11 +1,14 @@
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import isolation  # noqa: F401  (no real Claude Code session is typed into)
 from unittest.mock import patch
 from claude_remote import Relinker
+from isolation import REAL_REMOTE_IO as SystemIO
 
 PROMPT = """✻ done
 ────────
@@ -235,6 +238,21 @@ class TypeLiteralTests(unittest.TestCase):
         self.assertEqual(''.join(pieces), text)
         self.assertTrue(all(len(p.encode()) <= 8000 for p in pieces))  # tmux refuses ~16 KB
         self.assertTrue(all(c.args[0][1:5] == ['send-keys', '-t', '%1', '-l'] for c in run.call_args_list))
+
+
+class NoticeOrderTests(unittest.TestCase):
+    def test_lines_come_oldest_first_however_they_were_written(self):
+        # 2026-12-31 15:42: a session relinked mid-turn wrote "disconnected" (07:42:30) after the new link's line
+        # (07:42:34); it read as turned off by hand and the lost link was never registered again
+        def line(at, text):
+            return json.dumps({'type': 'system', 'timestamp': f'2026-12-31T07:42:{at}.000Z', 'content': text})
+        shown = 'Remote Control doesn\u2019t show this conversation\u2019s earlier messages'
+        off = '<local-command-stdout>Remote Control disconnected.</local-command-stdout>'
+        with tempfile.TemporaryDirectory() as home, patch('claude_remote.PROJECTS', home):
+            folder = Path(home) / 'p'
+            folder.mkdir()
+            (folder / 's1.jsonl').write_text(line(34, shown) + '\n' + line(30, off) + '\n')
+            self.assertEqual([text for _, text in SystemIO().notices('s1')], [off, shown])
 
 
 class LastErrorTests(unittest.TestCase):
